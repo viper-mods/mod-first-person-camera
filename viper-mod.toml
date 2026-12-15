@@ -1,9 +1,7 @@
-# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
-# Rename: `id` is the store id (the store's repository is viper-mods/mod-<id>), `dll` is what
-# cargo builds.
-id = "template"
-dll = "viper_mod_template.dll"
-name = "Mod Template"
-description = "Endless stamina on a hotkey (Ctrl+Shift+T, rebindable in Key Bindings), remembered between sessions. The starting point for new VIper mods."
+id = "first-person-camera"
+dll = "viper_first_person_camera.dll"
+ui = "viper_first_person_camera.ui.html"
+name = "First Person Camera"
+description = "First-person camera on foot and in vehicles with Dynamic Driving Camera (drift look-ahead, speed FOV, braking/acceleration/shift pitch inertia, and road micro-shake)."
 license = "GPL-3.0-or-later"
 abi = 2

@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>First Person Camera — VIper Settings</title>
+  <style>
+    :root {
+      --bg: transparent;
+      --surface: rgba(255, 255, 255, 0.045);
+      --surface-hover: rgba(255, 255, 255, 0.075);
+      --border: rgba(255, 255, 255, 0.09);
+      --text: #eef1f5;
+      --muted: #8b95a5;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.16);
+      --accent-border: rgba(56, 189, 248, 0.45);
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap {
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 14px 16px 26px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 4px;
+    }
+    .title-block h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .title-block p {
+      margin: 3px 0 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent);
+      white-space: nowrap;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .card-head h2 {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #cbd5e1;
+    }
+    .card-head span {
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .preset-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
+    .preset-btn {
+      appearance: none;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 10px;
+      color: var(--text);
+      cursor: pointer;
+      text-align: left;
+      transition: border-color 120ms ease, background 120ms ease, transform 80ms ease;
+    }
+    .preset-btn:hover {
+      background: var(--surface-hover);
+      border-color: rgba(255, 255, 255, 0.2);
+    }
+    .preset-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+    }
+    .preset-btn .pname {
+      display: block;
+      font-weight: 600;
+      font-size: 12.5px;
+    }
+    .preset-btn .pdesc {
+      display: block;
+      margin-top: 2px;
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.3;
+    }
+    .preset-btn.active .pdesc {
+      color: #bae6fd;
+    }
+    .sliders-group.dimmed {
+      opacity: 0.45;
+      pointer-events: none;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      align-items: center;
+      gap: 6px 12px;
+    }
+    .row-label {
+      font-weight: 500;
+      font-size: 13px;
+    }
+    .row-sub {
+      grid-column: 1 / -1;
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-top: -4px;
+    }
+    .val {
+      font-variant-numeric: tabular-nums;
+      font-weight: 600;
+      font-size: 12.5px;
+      color: var(--accent);
+      min-width: 64px;
+      text-align: right;
+    }
+    input[type="range"] {
+      grid-column: 1 / -1;
+      width: 100%;
+      accent-color: var(--accent);
+      cursor: pointer;
+      margin: 2px 0 0;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px 16px;
+    }
+    .key-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .key-input {
+      background: rgba(0, 0, 0, 0.28);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--text);
+      padding: 6px 10px;
+      font: 12.5px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+      width: 170px;
+      text-align: center;
+    }
+    .key-input:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-soft);
+    }
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-top: 2px;
+    }
+    .status {
+      font-size: 12px;
+      color: var(--muted);
+      min-height: 18px;
+    }
+    .status.ok { color: var(--ok); }
+    .status.warn { color: var(--warn); }
+    .actions {
+      display: flex;
+      gap: 8px;
+    }
+    button.btn {
+      appearance: none;
+      border-radius: 9px;
+      padding: 7px 14px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+    button.btn:hover { background: var(--surface-hover); }
+    button.btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #06131c;
+    }
+    button.btn.primary:hover { filter: brightness(1.08); }
+    @media (max-width: 560px) {
+      .preset-grid { grid-template-columns: repeat(2, 1fr); }
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div class="title-block">
+        <h1>First Person Camera</h1>
+        <p>First-person camera on foot and in vehicles with Dynamic Driving Camera physics.</p>
+      </div>
+      <span class="badge" id="versionBadge">v0.1.0</span>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Dynamic Driving Camera</h2>
+        <span id="drivingSummary">Dynamic preset</span>
+      </div>
+      <div class="preset-grid" id="presetGrid">
+        <button type="button" class="preset-btn" data-preset="subtle">
+          <span class="pname">Subtle</span>
+          <span class="pdesc">Gentle look-ahead and light road feel</span>
+        </button>
+        <button type="button" class="preset-btn" data-preset="dynamic">
+          <span class="pname">Dynamic</span>
+          <span class="pdesc">Balanced drift lead, FOV, and inertia</span>
+        </button>
+        <button type="button" class="preset-btn" data-preset="motorsport">
+          <span class="pname">Motorsport</span>
+          <span class="pdesc">Crisp apex lead, punchy shift &amp; speed feel</span>
+        </button>
+        <button type="button" class="preset-btn" data-preset="off">
+          <span class="pname">Off</span>
+          <span class="pdesc">Pure locked first-person view</span>
+        </button>
+      </div>
+
+      <div class="sliders-group" id="drivingSliders">
+        <div class="row">
+          <span class="row-label">Drift / Yaw Look-Ahead</span>
+          <span class="val" id="val_look_ahead_pct">100%</span>
+          <span class="row-sub">Smoothly looks into corners and slides; fades out immediately when you move the camera or aim.</span>
+          <input type="range" id="look_ahead_pct" min="0" max="200" step="5" value="100" />
+        </div>
+        <div class="row" style="margin-top:10px;">
+          <span class="row-label">Speed &amp; Acceleration FOV</span>
+          <span class="val" id="val_speed_fov_deg">+10.0°</span>
+          <span class="row-sub">Progressive high-speed FOV boost with subtle acceleration surge and braking compression.</span>
+          <input type="range" id="speed_fov_deg" min="0" max="18" step="1" value="10" />
+        </div>
+        <div class="row" style="margin-top:10px;">
+          <span class="row-label">Accel / Brake / Shift Impulse</span>
+          <span class="val" id="val_impulse_pct">100%</span>
+          <span class="row-sub">Spring-damped pitch, fore-aft head inertia, cornering lean, and upshift torque-cut feel.</span>
+          <input type="range" id="impulse_pct" min="0" max="200" step="5" value="100" />
+        </div>
+        <div class="row" style="margin-top:10px;">
+          <span class="row-label">Road / Suspension Micro-Shake</span>
+          <span class="val" id="val_shake_pct">100%</span>
+          <span class="row-sub">Speed- and bump-scaled micro-rumble; settles cleanly to zero while parked.</span>
+          <input type="range" id="shake_pct" min="0" max="200" step="5" value="100" />
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Camera &amp; Optics</h2>
+        <span>Applies on foot and in vehicles</span>
+      </div>
+      <div class="row">
+        <span class="row-label">Base Field of View</span>
+        <span class="val" id="val_fov">80°</span>
+        <input type="range" id="fov" min="65" max="105" step="1" value="80" />
+      </div>
+      <div class="grid-2">
+        <div class="row">
+          <span class="row-label">Near Clip Plane</span>
+          <span class="val" id="val_near_clip">0.28 m</span>
+          <input type="range" id="near_clip" min="0.05" max="0.60" step="0.01" value="0.28" />
+        </div>
+        <div class="row">
+          <span class="row-label">Transition Blend</span>
+          <span class="val" id="val_blend_ms">180 ms</span>
+          <input type="range" id="blend_ms" min="0" max="500" step="20" value="180" />
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Eye Offsets</h2>
+        <span>Local position relative to ped</span>
+      </div>
+      <div class="grid-2">
+        <div class="row">
+          <span class="row-label">On-Foot Height</span>
+          <span class="val" id="val_foot_height">+0.66 m</span>
+          <input type="range" id="foot_height" min="0.30" max="0.95" step="0.01" value="0.66" />
+        </div>
+        <div class="row">
+          <span class="row-label">On-Foot Forward</span>
+          <span class="val" id="val_foot_forward">+0.18 m</span>
+          <input type="range" id="foot_forward" min="0.00" max="0.45" step="0.01" value="0.18" />
+        </div>
+        <div class="row">
+          <span class="row-label">Vehicle Height</span>
+          <span class="val" id="val_veh_height">+0.58 m</span>
+          <input type="range" id="veh_height" min="0.25" max="0.95" step="0.01" value="0.58" />
+        </div>
+        <div class="row">
+          <span class="row-label">Vehicle Forward</span>
+          <span class="val" id="val_veh_forward">+0.22 m</span>
+          <input type="range" id="veh_forward" min="0.00" max="0.50" step="0.01" value="0.22" />
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Hotkeys</h2>
+        <span>In-game menu key is configured in Key Bindings</span>
+      </div>
+      <div class="key-row">
+        <div>
+          <div class="row-label">Toggle First Person</div>
+          <div style="font-size:11.5px;color:var(--muted);">Switch between third-person and first-person anytime</div>
+        </div>
+        <input type="text" class="key-input" id="key_toggle" value="Ctrl+Shift+V" spellcheck="false" />
+      </div>
+    </div>
+
+    <div class="footer">
+      <div class="status" id="status">Ready</div>
+      <div class="actions">
+        <button type="button" class="btn" id="resetBtn">Reset Defaults</button>
+        <button type="button" class="btn primary" id="saveBtn">Save Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const PRESETS = {
+        subtle:     { look_ahead_pct: 60,  speed_fov_deg: 6,  impulse_pct: 55,  shake_pct: 45,  label: 'Subtle' },
+        dynamic:    { look_ahead_pct: 100, speed_fov_deg: 10, impulse_pct: 100, shake_pct: 100, label: 'Dynamic' },
+        motorsport: { look_ahead_pct: 145, speed_fov_deg: 15, impulse_pct: 155, shake_pct: 140, label: 'Motorsport' },
+        off:        { look_ahead_pct: 0,   speed_fov_deg: 0,  impulse_pct: 0,   shake_pct: 0,   label: 'Off' }
+      };
+
+      const DEFAULTS = {
+        keys: { toggle: 'Ctrl+Shift+V' },
+        mod: {
+          fov: 80,
+          foot_height: 0.66,
+          foot_forward: 0.18,
+          veh_height: 0.58,
+          veh_forward: 0.22,
+          near_clip: 0.28,
+          blend_ms: 180,
+          driving_preset: 'dynamic',
+          look_ahead_pct: 100,
+          speed_fov_deg: 10,
+          impulse_pct: 100,
+          shake_pct: 100
+        }
+      };
+
+      let currentPreset = 'dynamic';
+
+      const $ = (id) => document.getElementById(id);
+
+      function setStatus(msg, cls) {
+        const el = $('status');
+        el.textContent = msg;
+        el.className = 'status' + (cls ? ' ' + cls : '');
+      }
+
+      function num(v, fallback) {
+        const n = Number(v);
+        return Number.isFinite(n) ? n : fallback;
+      }
+
+      function updateReadouts() {
+        $('val_fov').textContent = Math.round(num($('fov').value, 80)) + '°';
+        $('val_near_clip').textContent = num($('near_clip').value, 0.28).toFixed(2) + ' m';
+        const blend = Math.round(num($('blend_ms').value, 180));
+        $('val_blend_ms').textContent = blend === 0 ? 'Instant' : blend + ' ms';
+        $('val_foot_height').textContent = '+' + num($('foot_height').value, 0.66).toFixed(2) + ' m';
+        $('val_foot_forward').textContent = '+' + num($('foot_forward').value, 0.18).toFixed(2) + ' m';
+        $('val_veh_height').textContent = '+' + num($('veh_height').value, 0.58).toFixed(2) + ' m';
+        $('val_veh_forward').textContent = '+' + num($('veh_forward').value, 0.22).toFixed(2) + ' m';
+
+        $('val_look_ahead_pct').textContent = Math.round(num($('look_ahead_pct').value, 100)) + '%';
+        $('val_speed_fov_deg').textContent = '+' + num($('speed_fov_deg').value, 10).toFixed(1) + '°';
+        $('val_impulse_pct').textContent = Math.round(num($('impulse_pct').value, 100)) + '%';
+        $('val_shake_pct').textContent = Math.round(num($('shake_pct').value, 100)) + '%';
+
+        const isOff = currentPreset === 'off';
+        $('drivingSliders').classList.toggle('dimmed', isOff);
+        $('drivingSummary').textContent = isOff
+          ? 'Disabled (pure first-person)'
+          : (PRESETS[currentPreset] ? PRESETS[currentPreset].label : 'Dynamic') + ' preset';
+
+        document.querySelectorAll('.preset-btn').forEach((btn) => {
+          btn.classList.toggle('active', btn.dataset.preset === currentPreset);
+        });
+      }
+
+      function applyPreset(name) {
+        const key = PRESETS[name] ? name : 'dynamic';
+        currentPreset = key;
+        const p = PRESETS[key];
+        $('look_ahead_pct').value = p.look_ahead_pct;
+        $('speed_fov_deg').value = p.speed_fov_deg;
+        $('impulse_pct').value = p.impulse_pct;
+        $('shake_pct').value = p.shake_pct;
+        updateReadouts();
+      }
+
+      function applyConfig(cfg) {
+        const keys = (cfg && cfg.keys) || {};
+        const mod = (cfg && cfg.mod) || {};
+
+        $('key_toggle').value = keys.toggle || DEFAULTS.keys.toggle;
+        $('fov').value = num(mod.fov, DEFAULTS.mod.fov);
+        $('foot_height').value = num(mod.foot_height, DEFAULTS.mod.foot_height);
+        $('foot_forward').value = num(mod.foot_forward, DEFAULTS.mod.foot_forward);
+        $('veh_height').value = num(mod.veh_height, DEFAULTS.mod.veh_height);
+        $('veh_forward').value = num(mod.veh_forward, DEFAULTS.mod.veh_forward);
+        $('near_clip').value = num(mod.near_clip, DEFAULTS.mod.near_clip);
+        $('blend_ms').value = num(mod.blend_ms, DEFAULTS.mod.blend_ms);
+
+        const rawPreset = String(mod.driving_preset || DEFAULTS.mod.driving_preset).toLowerCase();
+        const presetKey = PRESETS[rawPreset] ? rawPreset : 'dynamic';
+        const pDef = PRESETS[presetKey];
+        currentPreset = presetKey;
+
+        $('look_ahead_pct').value = mod.look_ahead_pct !== undefined ? num(mod.look_ahead_pct, pDef.look_ahead_pct) : pDef.look_ahead_pct;
+        $('speed_fov_deg').value = mod.speed_fov_deg !== undefined ? num(mod.speed_fov_deg, pDef.speed_fov_deg) : pDef.speed_fov_deg;
+        $('impulse_pct').value = mod.impulse_pct !== undefined ? num(mod.impulse_pct, pDef.impulse_pct) : pDef.impulse_pct;
+        $('shake_pct').value = mod.shake_pct !== undefined ? num(mod.shake_pct, pDef.shake_pct) : pDef.shake_pct;
+
+        updateReadouts();
+      }
+
+      function collectConfig() {
+        return {
+          keys: {
+            toggle: ($('key_toggle').value || DEFAULTS.keys.toggle).trim()
+          },
+          mod: {
+            fov: Math.round(num($('fov').value, DEFAULTS.mod.fov)),
+            foot_height: Number(num($('foot_height').value, DEFAULTS.mod.foot_height).toFixed(2)),
+            foot_forward: Number(num($('foot_forward').value, DEFAULTS.mod.foot_forward).toFixed(2)),
+            veh_height: Number(num($('veh_height').value, DEFAULTS.mod.veh_height).toFixed(2)),
+            veh_forward: Number(num($('veh_forward').value, DEFAULTS.mod.veh_forward).toFixed(2)),
+            near_clip: Number(num($('near_clip').value, DEFAULTS.mod.near_clip).toFixed(2)),
+            blend_ms: Math.round(num($('blend_ms').value, DEFAULTS.mod.blend_ms)),
+            driving_preset: currentPreset,
+            look_ahead_pct: Math.round(num($('look_ahead_pct').value, 100)),
+            speed_fov_deg: Number(num($('speed_fov_deg').value, 10).toFixed(1)),
+            impulse_pct: Math.round(num($('impulse_pct').value, 100)),
+            shake_pct: Math.round(num($('shake_pct').value, 100))
+          }
+        };
+      }
+
+      document.querySelectorAll('.preset-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          applyPreset(btn.dataset.preset);
+          setStatus('Preset "' + PRESETS[currentPreset].label + '" selected (click Save Settings)', '');
+        });
+      });
+
+      document.querySelectorAll('input[type="range"]').forEach((el) => {
+        el.addEventListener('input', () => {
+          updateReadouts();
+          setStatus('Unsaved changes', 'warn');
+        });
+      });
+
+      $('key_toggle').addEventListener('input', () => setStatus('Unsaved changes', 'warn'));
+
+      $('resetBtn').addEventListener('click', () => {
+        applyConfig(DEFAULTS);
+        setStatus('Defaults restored (click Save Settings)', 'warn');
+      });
+
+      $('saveBtn').addEventListener('click', async () => {
+        const cfg = collectConfig();
+        try {
+          if (window.viperMod && typeof window.viperMod.saveConfig === 'function') {
+            await window.viperMod.saveConfig(cfg);
+            setStatus('Saved to viper.toml', 'ok');
+          } else {
+            setStatus('Preview mode: settings validated', 'ok');
+          }
+        } catch (err) {
+          setStatus('Save failed: ' + (err && err.message ? err.message : String(err)), 'warn');
+        }
+      });
+
+      async function init() {
+        applyConfig(DEFAULTS);
+        if (window.viperMod && typeof window.viperMod.getConfig === 'function') {
+          try {
+            const loaded = await window.viperMod.getConfig();
+            if (loaded) applyConfig(loaded);
+            setStatus('Loaded settings', '');
+          } catch (err) {
+            setStatus('Using defaults (' + (err && err.message ? err.message : 'unconfigured') + ')', 'warn');
+          }
+        }
+      }
+
+      init();
+    })();
+  </script>
+</body>
+</html>
