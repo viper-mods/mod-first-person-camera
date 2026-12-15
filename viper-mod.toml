@@ -1,0 +1,9 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+# Rename: `id` is the store id (the store's repository is viper-mods/mod-<id>), `dll` is what
+# cargo builds.
+id = "template"
+dll = "viper_mod_template.dll"
+name = "Mod Template"
+description = "Endless stamina on a hotkey (Ctrl+Shift+T, rebindable in Key Bindings), remembered between sessions. The starting point for new VIper mods."
+license = "GPL-3.0-or-later"
+abi = 2

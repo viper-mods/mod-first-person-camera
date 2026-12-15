@@ -1,0 +1,32 @@
+[package]
+# Rename: the package name is also the mod's folder (mods\<name>\) and its log name.
+name = "viper-mod-template"
+description = "Endless stamina on a hotkey: the VIper mod template."
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+# Rename: the DLL is <name>.dll; viper-mod.toml's `dll` must match.
+name = "viper_mod_template"
+crate-type = ["cdylib"]
+
+[dependencies]
+# The VIper framework, pinned by commit. To move to a newer VIper, change both revs and run
+# `cargo update -p viper`.
+viper = { git = "https://github.com/viper-community/viper", rev = "3b3fe10fc8693936a8e95e549f1de589ad4075cd" }
+viper-rt = { git = "https://github.com/viper-community/viper", rev = "3b3fe10fc8693936a8e95e549f1de589ad4075cd" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true
