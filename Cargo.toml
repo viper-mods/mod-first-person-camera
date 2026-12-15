@@ -1,7 +1,7 @@
 [package]
 name = "viper-first-person-camera"
-description = "First-person camera on foot and in vehicles with dynamic driving camera physics."
-version = "0.1.0"
+description = "Native Camera View 4 first-person on foot and in vehicles with Dynamic Driving Camera physics."
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false

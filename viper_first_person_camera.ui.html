@@ -91,6 +91,69 @@
       font-size: 11px;
       color: var(--muted);
     }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .toggle-copy .row-label {
+      display: block;
+    }
+    .toggle-copy .sub {
+      display: block;
+      margin-top: 2px;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .switch {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .switch input {
+      position: absolute;
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+    .track {
+      width: 40px;
+      height: 22px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.14);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      position: relative;
+      transition: background 150ms ease, border-color 150ms ease;
+    }
+    .thumb {
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #fff;
+      transition: transform 150ms ease;
+    }
+    .switch input:checked + .track {
+      background: var(--accent);
+      border-color: var(--accent);
+    }
+    .switch input:checked + .track .thumb {
+      transform: translateX(18px);
+    }
+    .pill-hint {
+      font-size: 11.5px;
+      color: #bae6fd;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      border-radius: 9px;
+      padding: 8px 10px;
+      line-height: 1.4;
+    }
     .preset-grid {
       display: grid;
       grid-template-columns: repeat(4, 1fr);
@@ -130,7 +193,7 @@
     .preset-btn.active .pdesc {
       color: #bae6fd;
     }
-    .sliders-group.dimmed {
+    .sliders-group.dimmed, .dimmed {
       opacity: 0.45;
       pointer-events: none;
     }
@@ -155,7 +218,7 @@
       font-weight: 600;
       font-size: 12.5px;
       color: var(--accent);
-      min-width: 64px;
+      min-width: 76px;
       text-align: right;
     }
     input[type="range"] {
@@ -183,7 +246,7 @@
       color: var(--text);
       padding: 6px 10px;
       font: 12.5px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
-      width: 170px;
+      width: 190px;
       text-align: center;
     }
     .key-input:focus {
@@ -239,9 +302,29 @@
     <div class="header">
       <div class="title-block">
         <h1>First Person Camera</h1>
-        <p>First-person camera on foot and in vehicles with Dynamic Driving Camera physics.</p>
+        <p>Native Camera View 4 on foot and in vehicles with Dynamic Driving Camera physics.</p>
       </div>
-      <span class="badge" id="versionBadge">v0.1.0</span>
+      <span class="badge" id="versionBadge">v0.2.0</span>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Native Camera View 4</h2>
+        <span>Zero separate hotkey needed</span>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <span class="row-label">Integrate as Camera View 4</span>
+          <span class="sub">Adds First Person to GTA VI's built-in camera view selector (on foot and in vehicles). Stays active while aiming, shooting, and entering/exiting cars.</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="native_view4" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="pill-hint">
+        <strong>Controls:</strong> Hold <strong>D-Pad Down + X</strong> (controller) or hold <strong>Z</strong> / <strong>Down Arrow + Space</strong> (keyboard) to cycle <em>View 1 &rarr; View 2 &rarr; View 3 &rarr; View 4 (First Person) &rarr; View 1</em>. Automatically yields cleanly if BBC First Person is active.
+      </div>
     </div>
 
     <div class="card">
@@ -299,67 +382,71 @@
     <div class="card">
       <div class="card-head">
         <h2>Camera &amp; Optics</h2>
-        <span>Applies on foot and in vehicles</span>
+        <span>Applies on foot and in vehicles (scopes &amp; ADS zoom natively)</span>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <span class="row-label">Override Base Field of View</span>
+          <span class="sub">Leave off to use GTA VI's native FOV (recommended); Dynamic Driving speed FOV still applies in vehicles.</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="custom_fov_enabled" />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="row" id="fovSliderWrap">
+        <span class="row-label">Base Field of View</span>
+        <span class="val" id="val_fov">Game Default</span>
+        <input type="range" id="fov" min="60" max="105" step="1" value="80" />
       </div>
       <div class="row">
-        <span class="row-label">Base Field of View</span>
-        <span class="val" id="val_fov">80°</span>
-        <input type="range" id="fov" min="65" max="105" step="1" value="80" />
-      </div>
-      <div class="grid-2">
-        <div class="row">
-          <span class="row-label">Near Clip Plane</span>
-          <span class="val" id="val_near_clip">0.28 m</span>
-          <input type="range" id="near_clip" min="0.05" max="0.60" step="0.01" value="0.28" />
-        </div>
-        <div class="row">
-          <span class="row-label">Transition Blend</span>
-          <span class="val" id="val_blend_ms">180 ms</span>
-          <input type="range" id="blend_ms" min="0" max="500" step="20" value="180" />
-        </div>
+        <span class="row-label">Near Clip Plane</span>
+        <span class="val" id="val_near_clip">0.06 m</span>
+        <span class="row-sub">Keep near 0.06 m so dashboards, steering wheels, and weapon models render cleanly.</span>
+        <input type="range" id="near_clip" min="0.02" max="0.50" step="0.01" value="0.06" />
       </div>
     </div>
 
     <div class="card">
       <div class="card-head">
         <h2>Eye Offsets</h2>
-        <span>Local position relative to ped</span>
+        <span>Relative to head bone (skel_head)</span>
       </div>
       <div class="grid-2">
         <div class="row">
-          <span class="row-label">On-Foot Height</span>
-          <span class="val" id="val_foot_height">+0.66 m</span>
-          <input type="range" id="foot_height" min="0.30" max="0.95" step="0.01" value="0.66" />
+          <span class="row-label">On-Foot Up</span>
+          <span class="val" id="val_head_foot_up">+0.06 m</span>
+          <input type="range" id="head_foot_up" min="-0.25" max="0.40" step="0.01" value="0.06" />
         </div>
         <div class="row">
           <span class="row-label">On-Foot Forward</span>
-          <span class="val" id="val_foot_forward">+0.18 m</span>
-          <input type="range" id="foot_forward" min="0.00" max="0.45" step="0.01" value="0.18" />
+          <span class="val" id="val_head_foot_forward">+0.11 m</span>
+          <input type="range" id="head_foot_forward" min="-0.25" max="0.50" step="0.01" value="0.11" />
         </div>
         <div class="row">
-          <span class="row-label">Vehicle Height</span>
-          <span class="val" id="val_veh_height">+0.58 m</span>
-          <input type="range" id="veh_height" min="0.25" max="0.95" step="0.01" value="0.58" />
+          <span class="row-label">Vehicle Up</span>
+          <span class="val" id="val_head_veh_up">+0.06 m</span>
+          <input type="range" id="head_veh_up" min="-0.25" max="0.40" step="0.01" value="0.06" />
         </div>
         <div class="row">
           <span class="row-label">Vehicle Forward</span>
-          <span class="val" id="val_veh_forward">+0.22 m</span>
-          <input type="range" id="veh_forward" min="0.00" max="0.50" step="0.01" value="0.22" />
+          <span class="val" id="val_head_veh_forward">+0.11 m</span>
+          <input type="range" id="head_veh_forward" min="-0.25" max="0.50" step="0.01" value="0.11" />
         </div>
       </div>
     </div>
 
     <div class="card">
       <div class="card-head">
-        <h2>Hotkeys</h2>
+        <h2>Optional Direct Hotkey</h2>
         <span>In-game menu key is configured in Key Bindings</span>
       </div>
       <div class="key-row">
         <div>
-          <div class="row-label">Toggle First Person</div>
-          <div style="font-size:11.5px;color:var(--muted);">Switch between third-person and first-person anytime</div>
+          <div class="row-label">Direct Toggle First Person (Optional)</div>
+          <div style="font-size:11.5px;color:var(--muted);">Leave blank to use Camera View 4 only, or enter a binding like Ctrl+Shift+V</div>
         </div>
-        <input type="text" class="key-input" id="key_toggle" value="Ctrl+Shift+V" spellcheck="false" />
+        <input type="text" class="key-input" id="key_toggle" value="" placeholder="Unbound (View 4)" spellcheck="false" />
       </div>
     </div>
 
@@ -382,15 +469,15 @@
       };
 
       const DEFAULTS = {
-        keys: { toggle: 'Ctrl+Shift+V' },
+        keys: {},
         mod: {
-          fov: 80,
-          foot_height: 0.66,
-          foot_forward: 0.18,
-          veh_height: 0.58,
-          veh_forward: 0.22,
-          near_clip: 0.28,
-          blend_ms: 180,
+          native_view4: true,
+          fov: 0,
+          head_foot_up: 0.06,
+          head_foot_forward: 0.11,
+          head_veh_up: 0.06,
+          head_veh_forward: 0.11,
+          near_clip: 0.06,
           driving_preset: 'dynamic',
           look_ahead_pct: 100,
           speed_fov_deg: 10,
@@ -400,6 +487,7 @@
       };
 
       let currentPreset = 'dynamic';
+      let preservedKeys = {};
 
       const $ = (id) => document.getElementById(id);
 
@@ -414,15 +502,30 @@
         return Number.isFinite(n) ? n : fallback;
       }
 
+      function boolVal(v, fallback) {
+        if (typeof v === 'boolean') return v;
+        if (typeof v === 'string') {
+          const s = v.trim().toLowerCase();
+          if (s === 'true' || s === '1' || s === 'yes' || s === 'on') return true;
+          if (s === 'false' || s === '0' || s === 'no' || s === 'off') return false;
+        }
+        return fallback;
+      }
+
+      function fmtSigned(v) {
+        const n = Number(v);
+        return (n >= 0 ? '+' : '') + n.toFixed(2) + ' m';
+      }
+
       function updateReadouts() {
-        $('val_fov').textContent = Math.round(num($('fov').value, 80)) + '°';
-        $('val_near_clip').textContent = num($('near_clip').value, 0.28).toFixed(2) + ' m';
-        const blend = Math.round(num($('blend_ms').value, 180));
-        $('val_blend_ms').textContent = blend === 0 ? 'Instant' : blend + ' ms';
-        $('val_foot_height').textContent = '+' + num($('foot_height').value, 0.66).toFixed(2) + ' m';
-        $('val_foot_forward').textContent = '+' + num($('foot_forward').value, 0.18).toFixed(2) + ' m';
-        $('val_veh_height').textContent = '+' + num($('veh_height').value, 0.58).toFixed(2) + ' m';
-        $('val_veh_forward').textContent = '+' + num($('veh_forward').value, 0.22).toFixed(2) + ' m';
+        const customFov = $('custom_fov_enabled').checked;
+        $('fovSliderWrap').classList.toggle('dimmed', !customFov);
+        $('val_fov').textContent = customFov ? (Math.round(num($('fov').value, 80)) + '°') : 'Game Default';
+        $('val_near_clip').textContent = num($('near_clip').value, 0.06).toFixed(2) + ' m';
+        $('val_head_foot_up').textContent = fmtSigned(num($('head_foot_up').value, 0.06));
+        $('val_head_foot_forward').textContent = fmtSigned(num($('head_foot_forward').value, 0.11));
+        $('val_head_veh_up').textContent = fmtSigned(num($('head_veh_up').value, 0.06));
+        $('val_head_veh_forward').textContent = fmtSigned(num($('head_veh_forward').value, 0.11));
 
         $('val_look_ahead_pct').textContent = Math.round(num($('look_ahead_pct').value, 100)) + '%';
         $('val_speed_fov_deg').textContent = '+' + num($('speed_fov_deg').value, 10).toFixed(1) + '°';
@@ -455,14 +558,24 @@
         const keys = (cfg && cfg.keys) || {};
         const mod = (cfg && cfg.mod) || {};
 
-        $('key_toggle').value = keys.toggle || DEFAULTS.keys.toggle;
-        $('fov').value = num(mod.fov, DEFAULTS.mod.fov);
-        $('foot_height').value = num(mod.foot_height, DEFAULTS.mod.foot_height);
-        $('foot_forward').value = num(mod.foot_forward, DEFAULTS.mod.foot_forward);
-        $('veh_height').value = num(mod.veh_height, DEFAULTS.mod.veh_height);
-        $('veh_forward').value = num(mod.veh_forward, DEFAULTS.mod.veh_forward);
+        preservedKeys = Object.assign({}, keys);
+        $('key_toggle').value = typeof keys.toggle === 'string' ? keys.toggle : '';
+        $('native_view4').checked = boolVal(mod.native_view4, DEFAULTS.mod.native_view4);
+
+        const loadedFov = num(mod.fov, DEFAULTS.mod.fov);
+        if (loadedFov > 0) {
+          $('custom_fov_enabled').checked = true;
+          $('fov').value = Math.min(105, Math.max(60, Math.round(loadedFov)));
+        } else {
+          $('custom_fov_enabled').checked = false;
+          $('fov').value = 80;
+        }
+
+        $('head_foot_up').value = num(mod.head_foot_up, DEFAULTS.mod.head_foot_up);
+        $('head_foot_forward').value = num(mod.head_foot_forward, DEFAULTS.mod.head_foot_forward);
+        $('head_veh_up').value = num(mod.head_veh_up, DEFAULTS.mod.head_veh_up);
+        $('head_veh_forward').value = num(mod.head_veh_forward, DEFAULTS.mod.head_veh_forward);
         $('near_clip').value = num(mod.near_clip, DEFAULTS.mod.near_clip);
-        $('blend_ms').value = num(mod.blend_ms, DEFAULTS.mod.blend_ms);
 
         const rawPreset = String(mod.driving_preset || DEFAULTS.mod.driving_preset).toLowerCase();
         const presetKey = PRESETS[rawPreset] ? rawPreset : 'dynamic';
@@ -478,18 +591,26 @@
       }
 
       function collectConfig() {
+        const nextKeys = Object.assign({}, preservedKeys);
+        const toggleStr = ($('key_toggle').value || '').trim();
+        if (toggleStr) {
+          nextKeys.toggle = toggleStr;
+        } else {
+          delete nextKeys.toggle;
+        }
+        const fovVal = $('custom_fov_enabled').checked
+          ? Math.round(num($('fov').value, 80))
+          : 0;
         return {
-          keys: {
-            toggle: ($('key_toggle').value || DEFAULTS.keys.toggle).trim()
-          },
+          keys: nextKeys,
           mod: {
-            fov: Math.round(num($('fov').value, DEFAULTS.mod.fov)),
-            foot_height: Number(num($('foot_height').value, DEFAULTS.mod.foot_height).toFixed(2)),
-            foot_forward: Number(num($('foot_forward').value, DEFAULTS.mod.foot_forward).toFixed(2)),
-            veh_height: Number(num($('veh_height').value, DEFAULTS.mod.veh_height).toFixed(2)),
-            veh_forward: Number(num($('veh_forward').value, DEFAULTS.mod.veh_forward).toFixed(2)),
+            native_view4: Boolean($('native_view4').checked),
+            fov: fovVal,
+            head_foot_up: Number(num($('head_foot_up').value, DEFAULTS.mod.head_foot_up).toFixed(2)),
+            head_foot_forward: Number(num($('head_foot_forward').value, DEFAULTS.mod.head_foot_forward).toFixed(2)),
+            head_veh_up: Number(num($('head_veh_up').value, DEFAULTS.mod.head_veh_up).toFixed(2)),
+            head_veh_forward: Number(num($('head_veh_forward').value, DEFAULTS.mod.head_veh_forward).toFixed(2)),
             near_clip: Number(num($('near_clip').value, DEFAULTS.mod.near_clip).toFixed(2)),
-            blend_ms: Math.round(num($('blend_ms').value, DEFAULTS.mod.blend_ms)),
             driving_preset: currentPreset,
             look_ahead_pct: Math.round(num($('look_ahead_pct').value, 100)),
             speed_fov_deg: Number(num($('speed_fov_deg').value, 10).toFixed(1)),
@@ -513,19 +634,30 @@
         });
       });
 
+      ['native_view4', 'custom_fov_enabled'].forEach((id) => {
+        $(id).addEventListener('change', () => {
+          updateReadouts();
+          setStatus('Unsaved changes', 'warn');
+        });
+      });
+
       $('key_toggle').addEventListener('input', () => setStatus('Unsaved changes', 'warn'));
 
       $('resetBtn').addEventListener('click', () => {
-        applyConfig(DEFAULTS);
+        const keepMenu = preservedKeys.menu ? { menu: preservedKeys.menu } : {};
+        applyConfig({ keys: keepMenu, mod: DEFAULTS.mod });
         setStatus('Defaults restored (click Save Settings)', 'warn');
       });
 
       $('saveBtn').addEventListener('click', async () => {
         const cfg = collectConfig();
         try {
-          if (window.viperMod && typeof window.viperMod.saveConfig === 'function') {
+          if (window.viperMod && typeof window.viperMod.saveParsed === 'function') {
+            await window.viperMod.saveParsed(cfg);
+            setStatus('Saved settings', 'ok');
+          } else if (window.viperMod && typeof window.viperMod.saveConfig === 'function') {
             await window.viperMod.saveConfig(cfg);
-            setStatus('Saved to viper.toml', 'ok');
+            setStatus('Saved settings', 'ok');
           } else {
             setStatus('Preview mode: settings validated', 'ok');
           }
@@ -536,10 +668,18 @@
 
       async function init() {
         applyConfig(DEFAULTS);
-        if (window.viperMod && typeof window.viperMod.getConfig === 'function') {
+        if (window.viperMod && typeof window.viperMod.onConfig === 'function') {
+          window.viperMod.onConfig((_raw, parsed) => {
+            if (parsed && typeof parsed === 'object') {
+              applyConfig(parsed);
+              setStatus('Loaded settings', '');
+            }
+          });
+        }
+        if (window.viperMod && typeof window.viperMod.getParsed === 'function') {
           try {
-            const loaded = await window.viperMod.getConfig();
-            if (loaded) applyConfig(loaded);
+            const loaded = await window.viperMod.getParsed();
+            if (loaded && typeof loaded === 'object') applyConfig(loaded);
             setStatus('Loaded settings', '');
           } catch (err) {
             setStatus('Using defaults (' + (err && err.message ? err.message : 'unconfigured') + ')', 'warn');

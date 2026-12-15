@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.0
+
+- **Native Camera View 4 Integration (Default ON)**: First Person is now built directly into GTA VI's own regular camera selector as **View 4** (`View 1 -> View 2 -> View 3 -> View 4 (First Person) -> View 1`) both on foot and in vehicles — cycle seamlessly using the game's normal camera change control (**Hold D-Pad Down + X** on controller, **Hold Z** or **Down Arrow + Space** on keyboard) with **zero extra hotkey mapping required**.
+- **Seamless Aiming, Shooting & Vehicle Transitions**: Hooks `camManager::Update` and `PropagateFrame` directly using the player's `skel_head` bone position and restores aim-reader frames cleanly each tick, so First Person stays active while aiming down sights, firing weapons, and getting in or out of vehicles, while automatically passing through sniper scopes and cutscenes.
+- **Dynamic Driving Camera on Native Frame**: All four presets (`Subtle`, `Dynamic`, `Motorsport`, `Off`) and sliders (Drift/Yaw Look-Ahead, Speed & Acceleration FOV, Braking/Accel/Shift Impulse, and Road/Suspension Micro-Shake) now drive the native First Person frame directly in vehicles.
+- **Zero-Conflict Interoperability**: Safely chains shared call-site and prologue hooks (`detour_or_chain_rva` / pre-call thunk compatible with VODKA's FOV hook) and automatically yields cleanly if `bbc_mods.dll`'s First Person hook is already active.
+- **Optional Hotkey & Updated Launcher UI**: Direct `toggle` hotkey is now optional (unbound by default, rebindable anytime in Launcher Key Bindings or the mod UI), and the Launcher settings UI (`viper_first_person_camera.ui.html`) now uses `window.viperMod.getParsed()` / `saveParsed()` with a dedicated Native Camera View 4 switch and `skel_head` offset controls.
+
 ## v0.1.0
 
 - First-person camera toggle (`Ctrl+Shift+V`, rebindable) on foot and inside vehicles with customizable FOV, eye height/forward offsets, near-clip plane, and transition blend.
