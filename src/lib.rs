@@ -1,13 +1,17 @@
-//! First Person Camera: seamless first-person view on foot and in vehicles,
+//! First Person Camera: native Camera View 4 integration on foot and in vehicles,
 //! enhanced with a configurable Dynamic Driving Camera physics system.
 //!
-//! | Action   | Default       | What it does                                               |
-//! |----------|---------------|------------------------------------------------------------|
-//! | `toggle` | Ctrl+Shift+V  | Toggle first-person view on/off (on foot and in vehicles)  |
-//! | `menu`   | Key Bindings  | Open the in-game First Person Camera menu                  |
+//! | Control / Action                                   | Default      | What it does                                                        |
+//! |----------------------------------------------------|--------------|---------------------------------------------------------------------|
+//! | **Hold D-Pad Down + X** / **Hold Z** / **↓+Space** | Native View 4 | Cycle GTA VI's built-in camera views: 1 -> 2 -> 3 -> **4 (FP)** -> 1 |
+//! | `toggle`                                           | Unbound      | Optional direct first-person toggle (rebindable in Key Bindings)    |
+//! | `menu`                                             | Key Bindings | Open the in-game First Person Camera menu                           |
 //!
-//! All hotkeys are rebindable under `[keys]` and parameters under `[mod]` in
-//! `viper.toml`, via the VIper Launcher settings UI (`viper_first_person_camera.ui.html`),
+//! First Person stays active while aiming, shooting, and getting in/out of vehicles, and
+//! automatically yields cleanly if `bbc_mods.dll`'s First Person hook is already active.
+//!
+//! All settings are configurable via the VIper Launcher settings UI
+//! (`viper_first_person_camera.ui.html`), `[mod]` in `mods/viper_first_person_camera.toml`,
 //! or in-game (`Save Settings` writes `mods\viper-first-person-camera\settings.toml`).
 
 #![cfg_attr(not(test), no_std)]
@@ -16,6 +20,8 @@
 extern crate alloc;
 
 mod dynamics;
+mod native_hooks;
+mod view4;
 
 use alloc::format;
 use alloc::rc::Rc;
@@ -25,14 +31,14 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use dynamics::{
-    DrivingConfig, DrivingDynamics, DrivingOutput, DrivingPreset, DrivingSample,
+    DrivingConfig, DrivingDynamics, DrivingPreset, DrivingSample,
     MAX_IMPULSE_PCT, MAX_LOOK_AHEAD_PCT, MAX_SHAKE_PCT, MAX_SPEED_FOV_DEG,
 };
+use native_hooks::{InstallOutcome, NativeCameraConfig, NativeDrivingFrame};
 use viper::controls::{self, Control};
 use viper::events::{Args, GameEvent};
 use viper::menu::{Event as MenuEvent, Menu, MenuHandler, Page, Row};
-use viper::{Camera, Chord, Error, Flow, Game, Key, Mod, Result, Rotation, TaskId, Vec3};
-use viper_rt::math::wrap_angle;
+use viper::{Error, Flow, Game, Mod, Result, TaskId};
 
 #[cfg(not(test))]
 viper::register!(register);
@@ -41,45 +47,36 @@ viper::register!(register);
 
 const TICK_MS: u64 = 16;
 
-const DEFAULT_FOV: f32 = 80.0;
-const MIN_FOV: f32 = 65.0;
-const MAX_FOV: f32 = 105.0;
-const MIN_EFFECTIVE_FOV: f32 = 60.0;
-const MAX_EFFECTIVE_FOV: f32 = 120.0;
+/// `0.0` = Game Default (preserves GTA VI's native FOV & ADS zoom; custom range `60°..105°`).
+const DEFAULT_FOV: f32 = 0.0;
+const MIN_CUSTOM_FOV: f32 = 60.0;
+const MAX_CUSTOM_FOV: f32 = 105.0;
 
-const DEFAULT_FOOT_HEIGHT: f32 = 0.66;
-const DEFAULT_FOOT_FORWARD: f32 = 0.18;
-const MIN_FOOT_HEIGHT: f32 = 0.30;
-const MAX_FOOT_HEIGHT: f32 = 0.95;
-const MIN_FOOT_FORWARD: f32 = 0.00;
-const MAX_FOOT_FORWARD: f32 = 0.45;
+/// Eye offsets relative to the player ped's `skel_head` bone (metres).
+const DEFAULT_HEAD_FOOT_UP: f32 = 0.06;
+const DEFAULT_HEAD_FOOT_FORWARD: f32 = 0.11;
+const DEFAULT_HEAD_VEH_UP: f32 = 0.06;
+const DEFAULT_HEAD_VEH_FORWARD: f32 = 0.11;
+const MIN_HEAD_UP: f32 = -0.25;
+const MAX_HEAD_UP: f32 = 0.40;
+const MIN_HEAD_FORWARD: f32 = -0.25;
+const MAX_HEAD_FORWARD: f32 = 0.50;
 
-const DEFAULT_VEH_HEIGHT: f32 = 0.58;
-const DEFAULT_VEH_FORWARD: f32 = 0.22;
-const MIN_VEH_HEIGHT: f32 = 0.25;
-const MAX_VEH_HEIGHT: f32 = 0.95;
-const MIN_VEH_FORWARD: f32 = 0.00;
-const MAX_VEH_FORWARD: f32 = 0.50;
+const DEFAULT_NEAR_CLIP: f32 = 0.06;
+const MIN_NEAR_CLIP: f32 = 0.02;
+const MAX_NEAR_CLIP: f32 = 0.50;
 
-const DEFAULT_NEAR_CLIP: f32 = 0.28;
-const MIN_NEAR_CLIP: f32 = 0.05;
-const MAX_NEAR_CLIP: f32 = 0.60;
-const MIN_FAR_CLIP: f32 = 1000.0;
-
-const DEFAULT_BLEND_MS: u32 = 180;
-const MAX_BLEND_MS: u32 = 500;
-const BLEND_PRESETS: &[u32] = &[0, 120, 180, 300, 450];
-
-const FOV_PRESETS: &[f32] = &[65.0, 70.0, 75.0, 80.0, 85.0, 90.0, 95.0, 100.0, 105.0];
+const FOV_PRESETS: &[f32] = &[
+    0.0, 60.0, 65.0, 70.0, 75.0, 80.0, 85.0, 90.0, 95.0, 100.0, 105.0,
+];
 const NEAR_CLIP_PRESETS: &[(&str, f32)] = &[
-    ("Close (0.12 m)", 0.12),
-    ("Tight (0.20 m)", 0.20),
-    ("Balanced (0.28 m)", 0.28),
-    ("Wide (0.38 m)", 0.38),
+    ("Ultra Close (0.04 m)", 0.04),
+    ("Default (0.06 m)", 0.06),
+    ("Close (0.10 m)", 0.10),
+    ("Balanced (0.18 m)", 0.18),
+    ("Wide (0.28 m)", 0.28),
 ];
 
-const MAX_PITCH_RAD: f32 = 1.48; // ~85 degrees up/down
-const MAX_ROLL_RAD: f32 = 0.10; // ~5.7 degrees safety cap
 const RAD_TO_DEG: f32 = 180.0 / core::f32::consts::PI;
 
 const CONTROL_VEH_BRAKE: Control = Control::named("INPUT_VEH_BRAKE");
@@ -97,135 +94,189 @@ const PAGE_CLIP: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Config {
+    /// Integrate First Person as Camera View 4 in GTA VI's built-in camera selector (default ON).
+    native_view4: bool,
+    /// Base vertical FOV in degrees (`0.0` = Game Default, or `60.0..=105.0`).
     fov: f32,
-    foot_height: f32,
-    foot_forward: f32,
-    veh_height: f32,
-    veh_forward: f32,
+    /// On-foot vertical offset from `skel_head` (metres).
+    head_foot_up: f32,
+    /// On-foot forward offset from `skel_head` (metres).
+    head_foot_forward: f32,
+    /// In-vehicle vertical offset from `skel_head` (metres).
+    head_veh_up: f32,
+    /// In-vehicle forward offset from `skel_head` (metres).
+    head_veh_forward: f32,
+    /// Near clip plane distance (metres).
     near_clip: f32,
-    blend_ms: u32,
+    /// Dynamic Driving Camera configuration.
     driving: DrivingConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
+            native_view4: true,
             fov: DEFAULT_FOV,
-            foot_height: DEFAULT_FOOT_HEIGHT,
-            foot_forward: DEFAULT_FOOT_FORWARD,
-            veh_height: DEFAULT_VEH_HEIGHT,
-            veh_forward: DEFAULT_VEH_FORWARD,
+            head_foot_up: DEFAULT_HEAD_FOOT_UP,
+            head_foot_forward: DEFAULT_HEAD_FOOT_FORWARD,
+            head_veh_up: DEFAULT_HEAD_VEH_UP,
+            head_veh_forward: DEFAULT_HEAD_VEH_FORWARD,
             near_clip: DEFAULT_NEAR_CLIP,
-            blend_ms: DEFAULT_BLEND_MS,
             driving: DrivingConfig::default(),
         }
     }
 }
 
 impl Config {
-    fn from_lookup<'a>(mut get: impl FnMut(&str) -> Option<&'a str>) -> Self {
-        let mut cfg = Self::default();
+    fn apply_lookup<'a>(&mut self, mut get: impl FnMut(&str) -> Option<&'a str>) {
+        if let Some(v) = parse_bool_setting(get("native_view4")) {
+            self.native_view4 = v;
+        }
         if let Some(v) = parse_f32_setting(get("fov")) {
-            cfg.fov = v;
+            self.fov = v;
         }
-        if let Some(v) = parse_f32_setting(get("foot_height")) {
-            cfg.foot_height = v;
+        if let Some(v) = parse_f32_setting(get("head_foot_up")) {
+            self.head_foot_up = v;
         }
-        if let Some(v) = parse_f32_setting(get("foot_forward")) {
-            cfg.foot_forward = v;
+        if let Some(v) = parse_f32_setting(get("head_foot_forward")) {
+            self.head_foot_forward = v;
         }
-        if let Some(v) = parse_f32_setting(get("veh_height")) {
-            cfg.veh_height = v;
+        if let Some(v) = parse_f32_setting(get("head_veh_up")) {
+            self.head_veh_up = v;
         }
-        if let Some(v) = parse_f32_setting(get("veh_forward")) {
-            cfg.veh_forward = v;
+        if let Some(v) = parse_f32_setting(get("head_veh_forward")) {
+            self.head_veh_forward = v;
         }
         if let Some(v) = parse_f32_setting(get("near_clip")) {
-            cfg.near_clip = v;
-        }
-        if let Some(v) = parse_u32_setting(get("blend_ms")) {
-            cfg.blend_ms = v;
+            self.near_clip = v;
         }
 
         // Apply preset defaults first, then allow explicit per-slider overrides on top.
         if let Some(raw_preset) = get("driving_preset") {
             if let Some(preset) = DrivingPreset::parse(raw_preset) {
-                cfg.driving = preset.defaults();
+                self.driving = preset.defaults();
             }
         }
         if let Some(v) = parse_u32_setting(get("look_ahead_pct")) {
-            cfg.driving.look_ahead_pct = v;
+            self.driving.look_ahead_pct = v;
         }
         if let Some(v) = parse_f32_setting(get("speed_fov_deg")) {
-            cfg.driving.speed_fov_deg = v;
+            self.driving.speed_fov_deg = v;
         }
         if let Some(v) = parse_u32_setting(get("impulse_pct")) {
-            cfg.driving.impulse_pct = v;
+            self.driving.impulse_pct = v;
         }
         if let Some(v) = parse_u32_setting(get("shake_pct")) {
-            cfg.driving.shake_pct = v;
+            self.driving.shake_pct = v;
         }
 
-        cfg.clamped()
+        *self = self.clamped();
+    }
+
+    fn from_lookup<'a>(get: impl FnMut(&str) -> Option<&'a str>) -> Self {
+        let mut cfg = Self::default();
+        cfg.apply_lookup(get);
+        cfg
     }
 
     fn from_mod(m: &Mod) -> Self {
         Self::from_lookup(|k| m.setting(k))
     }
 
+    fn merge_saved_settings(&mut self, g: &Game<'_>) {
+        let s = g.settings();
+        let keys = [
+            "native_view4",
+            "fov",
+            "head_foot_up",
+            "head_foot_forward",
+            "head_veh_up",
+            "head_veh_forward",
+            "near_clip",
+            "driving_preset",
+            "look_ahead_pct",
+            "speed_fov_deg",
+            "impulse_pct",
+            "shake_pct",
+        ];
+        let vals: Vec<(&str, Option<String>)> = keys.iter().map(|&k| (k, s.get(k))).collect();
+        self.apply_lookup(|k| {
+            vals.iter()
+                .find(|(name, _)| *name == k)
+                .and_then(|(_, v)| v.as_deref())
+        });
+    }
+
     fn clamped(mut self) -> Self {
-        self.fov = clamp_finite(self.fov, MIN_FOV, MAX_FOV, DEFAULT_FOV);
-        self.foot_height =
-            clamp_finite(self.foot_height, MIN_FOOT_HEIGHT, MAX_FOOT_HEIGHT, DEFAULT_FOOT_HEIGHT);
-        self.foot_forward = clamp_finite(
-            self.foot_forward,
-            MIN_FOOT_FORWARD,
-            MAX_FOOT_FORWARD,
-            DEFAULT_FOOT_FORWARD,
+        self.fov = clamp_fov(self.fov);
+        self.head_foot_up =
+            clamp_finite(self.head_foot_up, MIN_HEAD_UP, MAX_HEAD_UP, DEFAULT_HEAD_FOOT_UP);
+        self.head_foot_forward = clamp_finite(
+            self.head_foot_forward,
+            MIN_HEAD_FORWARD,
+            MAX_HEAD_FORWARD,
+            DEFAULT_HEAD_FOOT_FORWARD,
         );
-        self.veh_height =
-            clamp_finite(self.veh_height, MIN_VEH_HEIGHT, MAX_VEH_HEIGHT, DEFAULT_VEH_HEIGHT);
-        self.veh_forward =
-            clamp_finite(self.veh_forward, MIN_VEH_FORWARD, MAX_VEH_FORWARD, DEFAULT_VEH_FORWARD);
+        self.head_veh_up =
+            clamp_finite(self.head_veh_up, MIN_HEAD_UP, MAX_HEAD_UP, DEFAULT_HEAD_VEH_UP);
+        self.head_veh_forward = clamp_finite(
+            self.head_veh_forward,
+            MIN_HEAD_FORWARD,
+            MAX_HEAD_FORWARD,
+            DEFAULT_HEAD_VEH_FORWARD,
+        );
         self.near_clip =
             clamp_finite(self.near_clip, MIN_NEAR_CLIP, MAX_NEAR_CLIP, DEFAULT_NEAR_CLIP);
-        self.blend_ms = self.blend_ms.min(MAX_BLEND_MS);
         self.driving = self.driving.clamped();
         self
     }
 
-    fn offset_for(&self, in_vehicle: bool) -> Vec3 {
-        if in_vehicle {
-            Vec3::new(0.0, self.veh_forward, self.veh_height)
-        } else {
-            Vec3::new(0.0, self.foot_forward, self.foot_height)
+    fn to_native_config(&self) -> NativeCameraConfig {
+        NativeCameraConfig {
+            native_view4: self.native_view4,
+            fov: self.fov,
+            foot_up: self.head_foot_up,
+            foot_forward: self.head_foot_forward,
+            veh_up: self.head_veh_up,
+            veh_forward: self.head_veh_forward,
+            near_clip: self.near_clip,
         }
     }
 
-    fn next_blend_ms(&self) -> u32 {
-        for &preset in BLEND_PRESETS {
-            if preset > self.blend_ms {
-                return preset;
-            }
+    fn fov_label(&self) -> String {
+        if self.fov <= 0.0 {
+            String::from("Game Default")
+        } else {
+            format!("{:.0}°", self.fov)
         }
-        BLEND_PRESETS[0]
     }
 
     fn save_to_settings(&self, g: &Game<'_>) -> Result<()> {
         let s = g.settings();
+        s.set("native_view4", self.native_view4)?;
         s.set("fov", format!("{:.1}", self.fov))?;
-        s.set("foot_height", format!("{:.2}", self.foot_height))?;
-        s.set("foot_forward", format!("{:.2}", self.foot_forward))?;
-        s.set("veh_height", format!("{:.2}", self.veh_height))?;
-        s.set("veh_forward", format!("{:.2}", self.veh_forward))?;
+        s.set("head_foot_up", format!("{:.2}", self.head_foot_up))?;
+        s.set("head_foot_forward", format!("{:.2}", self.head_foot_forward))?;
+        s.set("head_veh_up", format!("{:.2}", self.head_veh_up))?;
+        s.set("head_veh_forward", format!("{:.2}", self.head_veh_forward))?;
         s.set("near_clip", format!("{:.2}", self.near_clip))?;
-        s.set("blend_ms", self.blend_ms)?;
         s.set("driving_preset", self.driving.preset.key())?;
         s.set("look_ahead_pct", self.driving.look_ahead_pct)?;
         s.set("speed_fov_deg", format!("{:.1}", self.driving.speed_fov_deg))?;
         s.set("impulse_pct", self.driving.impulse_pct)?;
         s.set("shake_pct", self.driving.shake_pct)?;
         s.save()
+    }
+}
+
+fn parse_bool_setting(raw: Option<&str>) -> Option<bool> {
+    let s = raw?.trim();
+    if s.eq_ignore_ascii_case("true") || s == "1" || s.eq_ignore_ascii_case("yes") || s.eq_ignore_ascii_case("on") {
+        Some(true)
+    } else if s.eq_ignore_ascii_case("false") || s == "0" || s.eq_ignore_ascii_case("no") || s.eq_ignore_ascii_case("off") {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -245,59 +296,21 @@ fn clamp_finite(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
     }
 }
 
-fn compose_rotation(base: Rotation, out: DrivingOutput) -> Rotation {
-    let base_pitch = if base.pitch.is_finite() { base.pitch } else { 0.0 };
-    let base_yaw = if base.yaw.is_finite() { base.yaw } else { 0.0 };
-    let pitch = (base_pitch + out.pitch_offset_rad).clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
-    let yaw = wrap_angle(base_yaw + out.yaw_offset_rad);
-    let roll = if out.roll_offset_rad.is_finite() {
-        out.roll_offset_rad.clamp(-MAX_ROLL_RAD, MAX_ROLL_RAD)
+fn clamp_fov(v: f32) -> f32 {
+    if !v.is_finite() || v <= 0.0 {
+        DEFAULT_FOV
     } else {
-        0.0
-    };
-    Rotation { pitch, roll, yaw }
-}
-
-fn compose_fov(base_fov: f32, fov_delta_deg: f32) -> f32 {
-    let delta = if fov_delta_deg.is_finite() {
-        fov_delta_deg
-    } else {
-        0.0
-    };
-    clamp_finite(base_fov + delta, MIN_EFFECTIVE_FOV, MAX_EFFECTIVE_FOV, DEFAULT_FOV)
-}
-
-fn approx_eq(a: f32, b: f32) -> bool {
-    (a - b).abs() < 1e-4
-}
-
-fn vec3_approx_eq(a: Vec3, b: Vec3) -> bool {
-    approx_eq(a.x, b.x) && approx_eq(a.y, b.y) && approx_eq(a.z, b.z)
+        v.clamp(MIN_CUSTOM_FOV, MAX_CUSTOM_FOV)
+    }
 }
 
 // --- Runtime state ---------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Attachment {
-    ped_addr: usize,
-    ped_slot: u32,
-    in_vehicle: bool,
-    offset: Vec3,
-}
-
 struct State {
     config: Config,
-    /// User wants first-person mode enabled.
-    enabled: bool,
-    /// Temporarily yielded to an active cutscene; resumes once the cutscene finishes.
-    paused_for_cutscene: bool,
-    cam: Option<Camera>,
     tick: Option<TaskId>,
-    attachment: Option<Attachment>,
-    applied_fov: f32,
-    applied_near_clip: f32,
-    far_clip: f32,
     last_tick_ms: u64,
+    prev_in_vehicle: bool,
     dynamics: DrivingDynamics,
     logged_dynamic_active: bool,
 }
@@ -306,15 +319,9 @@ impl Default for State {
     fn default() -> Self {
         Self {
             config: Config::default(),
-            enabled: false,
-            paused_for_cutscene: false,
-            cam: None,
             tick: None,
-            attachment: None,
-            applied_fov: 0.0,
-            applied_near_clip: 0.0,
-            far_clip: 0.0,
             last_tick_ms: 0,
+            prev_in_vehicle: false,
             dynamics: DrivingDynamics::new(),
             logged_dynamic_active: false,
         }
@@ -328,11 +335,11 @@ type Shared = Rc<RefCell<State>>;
 #[cfg_attr(test, allow(dead_code))]
 fn register(m: &mut Mod) {
     m.author("VIper").description(
-        "First-person camera on foot and in vehicles with Dynamic Driving Camera physics",
+        "Native Camera View 4 first-person on foot and in vehicles with Dynamic Driving Camera physics",
     );
 
     let config = Config::from_mod(m);
-    let toggle_label = String::from(m.key_setting("toggle").unwrap_or("Ctrl+Shift+V"));
+    let toggle_label = String::from(m.key_setting("toggle").unwrap_or("Unbound"));
     let menu_label = String::from(m.key_setting("menu").unwrap_or("Key Bindings"));
 
     let shared: Shared = Rc::new(RefCell::new(State {
@@ -340,77 +347,90 @@ fn register(m: &mut Mod) {
         ..State::default()
     }));
 
-    // Startup log banner
+    // Startup: merge persisted settings, install native Camera View 4 hooks, and start driving tick.
     let s = shared.clone();
-    m.on_start(move |_g| {
-        let cfg = s.borrow().config;
-        viper::log!(
-            "First Person Camera v{} ready (toggle={}, menu={}, fov={:.0}°, driving={})",
-            env!("CARGO_PKG_VERSION"),
-            toggle_label,
-            menu_label,
-            cfg.fov,
-            cfg.driving.preset.label(),
-        );
+    m.on_start(move |g| {
+        let cfg = {
+            let mut st = s.borrow_mut();
+            st.config.merge_saved_settings(g);
+            st.config
+        };
+
+        match native_hooks::install(cfg.to_native_config()) {
+            Ok(InstallOutcome::Installed { hooks_placed, chained }) => {
+                viper::log!(
+                    "First Person Camera v{} ready ({}/4 native View 4 hooks installed, chained={}, view4={}, toggle={}, menu={}, fov={}, driving={})",
+                    env!("CARGO_PKG_VERSION"),
+                    hooks_placed,
+                    chained,
+                    cfg.native_view4,
+                    toggle_label,
+                    menu_label,
+                    cfg.fov_label(),
+                    cfg.driving.preset.label(),
+                );
+                let prev = s.borrow_mut().tick.take();
+                if let Some(id) = prev {
+                    g.cancel(id);
+                }
+                let s_tick = s.clone();
+                let tick_id = g.every(TICK_MS, move |g| driving_tick(g, &s_tick));
+                s.borrow_mut().tick = Some(tick_id);
+            }
+            Ok(InstallOutcome::YieldedToBbc) => {
+                viper::log!(
+                    "First Person Camera v{}: auto-yielded cleanly to active bbc_mods.dll First Person hook",
+                    env!("CARGO_PKG_VERSION"),
+                );
+            }
+            Ok(InstallOutcome::Unavailable) => {
+                viper::log!(
+                    "First Person Camera v{}: native hooks unavailable in this environment",
+                    env!("CARGO_PKG_VERSION"),
+                );
+            }
+            Err(e) => {
+                viper::log!(
+                    "First Person Camera v{}: native View 4 hooks not installed ({e}); game runs untouched",
+                    env!("CARGO_PKG_VERSION"),
+                );
+            }
+        }
         Ok(())
     });
 
-    // Clean teardown on hot-reload / unload: always restores gameplay camera and FOV.
+    // Clean teardown on hot-reload / unload: restores View 1, aim frames, and original code bytes.
     let s = shared.clone();
     m.on_unload(move |g| {
-        deactivate(g, &s, 0, false);
-        viper::log!("First Person Camera unloaded (gameplay camera restored)");
+        if let Some(id) = s.borrow_mut().tick.take() {
+            g.cancel(id);
+        }
+        s.borrow_mut().dynamics.reset();
+        native_hooks::uninstall();
+        viper::log!("First Person Camera unloaded (native camera & hooks restored)");
         Ok(())
     });
 
-    // Toggle hotkey: Ctrl+Shift+V by default (zero conflicts with base game or other mods).
+    // Optional direct toggle hotkey: unbound by default (native View 4 requires zero extra binding;
+    // players who want a shortcut can bind `toggle` in Launcher Key Bindings or the mod UI).
     let s = shared.clone();
-    m.action("toggle", Chord::new(Key::V).ctrl().shift(), move |g| {
-        toggle_first_person(g, &s)
-    });
+    m.unbound_action("toggle", move |g| toggle_first_person(g, &s));
 
     // Standardized mod menu (automatically assigned a free F5-F12 slot in Launcher Key Bindings).
     m.mod_menu(ConfigMenu {
         state: shared.clone(),
     });
 
-    // React cleanly to player death and vehicle enter/exit transitions.
+    // React cleanly to vehicle enter/exit and player death without kicking the player out of FP.
     let s = shared.clone();
-    m.on_game_event(move |g, ev| {
+    m.on_game_event(move |_g, ev| {
         match ev {
-            GameEvent::PlayerDied => {
-                if s.borrow().enabled {
-                    deactivate(g, &s, 0, false);
-                    viper::log!("player died -> restored gameplay camera");
-                }
-            }
-            GameEvent::EnteredVehicle { .. } => {
+            GameEvent::PlayerDied | GameEvent::EnteredVehicle { .. } | GameEvent::LeftVehicle { .. } => {
                 let mut st = s.borrow_mut();
                 st.dynamics.reset();
                 st.logged_dynamic_active = false;
-                if st.enabled {
-                    viper::log!(
-                        "entered vehicle (dynamic driving preset={})",
-                        st.config.driving.preset.label()
-                    );
-                }
-            }
-            GameEvent::LeftVehicle { .. } => {
-                let (was_enabled, had_veh_attach) = {
-                    let mut st = s.borrow_mut();
-                    st.dynamics.reset();
-                    st.logged_dynamic_active = false;
-                    let had = st.attachment.map(|a| a.in_vehicle).unwrap_or(false);
-                    (st.enabled, had)
-                };
-                if was_enabled && had_veh_attach {
-                    let _ = apply_config_if_active(g, &s);
-                    let base_fov = s.borrow().config.fov;
-                    viper::log!(
-                        "exited vehicle -> restored base FOV={:.1}° and on-foot offset",
-                        base_fov
-                    );
-                }
+                st.prev_in_vehicle = matches!(ev, GameEvent::EnteredVehicle { .. });
+                native_hooks::clear_driving_frame(false);
             }
             _ => {}
         }
@@ -421,14 +441,14 @@ fn register(m: &mut Mod) {
     let s = shared.clone();
     m.export("toggle", "Toggle First Person Camera on/off", move |g, _| {
         toggle_first_person(g, &s)?;
-        Ok(Args::new().with(s.borrow().enabled))
+        Ok(Args::new().with(native_hooks::is_first_person_on()))
     });
 
     let s = shared.clone();
     m.export(
         "set_preset",
         "Set Dynamic Driving Camera preset (subtle|dynamic|motorsport|off)",
-        move |g, args: &Args| {
+        move |_g, args: &Args| {
             let name = args
                 .get(0)
                 .and_then(|v| v.as_str())
@@ -440,10 +460,10 @@ fn register(m: &mut Mod) {
                 st.config.driving.apply_preset(preset);
                 if preset == DrivingPreset::Off {
                     st.dynamics.reset();
+                    native_hooks::clear_driving_frame(false);
                 }
                 st.logged_dynamic_active = false;
             }
-            apply_config_if_active(g, &s)?;
             viper::log!("dynamic driving preset -> {}", preset.label());
             Ok(Args::new().with(preset.key()))
         },
@@ -452,17 +472,23 @@ fn register(m: &mut Mod) {
     let s = shared.clone();
     m.export(
         "status",
-        "Return current First Person Camera & Dynamic Driving telemetry",
+        "Return current First Person Camera, View 4, & Dynamic Driving telemetry",
         move |_g, _| {
             let st = s.borrow();
             let out = st.dynamics.last_output();
-            let in_veh = st.attachment.map(|a| a.in_vehicle).unwrap_or(false);
+            let fp_on = native_hooks::is_first_person_on();
+            let in_veh = native_hooks::is_in_vehicle();
+            let eff_fov = native_hooks::applied_fov();
             let msg = format!(
-                "enabled={} in_vehicle={} preset={} fov={:.2} base_fov={:.1} yaw_deg={:.2} pitch_deg={:.2} roll_deg={:.2} shake_mm={:.2} look_auth={:.2}",
-                st.enabled,
+                "enabled={} native_view4={} hooks={} chained={} yielded_to_bbc={} in_vehicle={} preset={} fov={:.2} base_fov={:.1} yaw_deg={:.2} pitch_deg={:.2} roll_deg={:.2} shake_mm={:.2} look_auth={:.2}",
+                fp_on,
+                st.config.native_view4,
+                native_hooks::hooks_placed(),
+                native_hooks::is_chained(),
+                native_hooks::is_yielded_to_bbc(),
                 in_veh,
                 st.config.driving.preset.key(),
-                if st.enabled { st.applied_fov } else { st.config.fov },
+                if fp_on && eff_fov > 0.0 { eff_fov } else { st.config.fov },
                 st.config.fov,
                 out.yaw_offset_rad * RAD_TO_DEG,
                 out.pitch_offset_rad * RAD_TO_DEG,
@@ -475,252 +501,81 @@ fn register(m: &mut Mod) {
     );
 }
 
-// --- Core camera lifecycle -------------------------------------------------------------------------
+// --- Core toggle & Dynamic Driving tick ------------------------------------------------------------
 
 fn toggle_first_person(g: &Game<'_>, shared: &Shared) -> Result<()> {
-    let currently_enabled = shared.borrow().enabled;
-    if currently_enabled {
-        let blend = shared.borrow().config.blend_ms;
-        deactivate(g, shared, blend, true);
-        Ok(())
-    } else {
-        activate(g, shared, true)
-    }
-}
-
-fn activate(g: &Game<'_>, shared: &Shared, announce: bool) -> Result<()> {
-    if g.cutscene_active() {
-        if announce {
-            let _ = g.notify("First Person Camera: unavailable during cutscenes");
-        }
+    if native_hooks::is_yielded_to_bbc() {
+        let _ = g.notify("First Person Camera: yielded to BBC First Person (use Camera View 4)");
         return Ok(());
     }
-
-    let me = g.player()?;
-    if me.death_state()?.is_dead() {
-        if announce {
-            let _ = g.notify("First Person Camera: unavailable while dead");
-        }
+    if !native_hooks::is_installed() {
+        let _ = g.notify("First Person Camera: native hooks unavailable on this build");
         return Ok(());
     }
-
-    let in_vehicle = me.vehicle()?.is_some();
-    let cfg = shared.borrow().config;
-    let offset = cfg.offset_for(in_vehicle);
-
-    let gp_view = g.gameplay_camera();
-    let rot = compose_rotation(gp_view.rotation, DrivingOutput::default());
-    let far_clip = g.rendered_clip().1.max(MIN_FAR_CLIP);
-    let start_pos = me.position()? + Vec3::new(0.0, 0.0, offset.z);
-
-    let cam = g.create_camera(start_pos, rot, cfg.fov)?;
-    if let Err(e) = cam.attach_to(&me.entity(), offset) {
-        cam.destroy();
-        return Err(e);
-    }
-    let _ = cam.set_clip(cfg.near_clip, far_clip);
-
-    if let Err(e) = g.render_cameras(&cam, cfg.blend_ms) {
-        cam.destroy();
-        return Err(e);
-    }
-
-    let prev_tick = shared.borrow_mut().tick.take();
-    if let Some(id) = prev_tick {
-        g.cancel(id);
-    }
-
-    let s_tick = shared.clone();
-    let tick_id = g.every(TICK_MS, move |g| tick(g, &s_tick));
-
-    let entity = me.entity();
-    let now_ms = g.now_ms();
-    {
+    let next = !native_hooks::is_first_person_on();
+    native_hooks::request_manual_toggle(next);
+    if !next {
         let mut st = shared.borrow_mut();
-        st.enabled = true;
-        st.paused_for_cutscene = false;
-        st.cam = Some(cam);
-        st.tick = Some(tick_id);
-        st.attachment = Some(Attachment {
-            ped_addr: entity.address(),
-            ped_slot: entity.slot(),
-            in_vehicle,
-            offset,
-        });
-        st.applied_fov = cfg.fov;
-        st.applied_near_clip = cfg.near_clip;
-        st.far_clip = far_clip;
-        st.last_tick_ms = now_ms;
         st.dynamics.reset();
         st.logged_dynamic_active = false;
-    }
-
-    viper::log!(
-        "enabled (in_vehicle={}, base_fov={:.1}°, driving={})",
-        in_vehicle,
-        cfg.fov,
-        cfg.driving.preset.label()
-    );
-    if announce {
-        let suffix = if in_vehicle && cfg.driving.is_enabled() {
+        let _ = g.notify("First Person Camera: OFF");
+    } else {
+        let cfg = shared.borrow().config;
+        let suffix = if cfg.driving.is_enabled() {
             format!(" — Driving: {}", cfg.driving.preset.label())
         } else {
             String::new()
         };
-        let _ = g.notify(&format!("First Person Camera: ON ({:.0}° FOV{})", cfg.fov, suffix));
+        let _ = g.notify(&format!("First Person Camera: ON ({}{})", cfg.fov_label(), suffix));
     }
     Ok(())
 }
 
-fn release_camera(g: &Game<'_>, cam: Camera, blend_ms: u32) {
-    let _ = g.stop_rendering_cameras(blend_ms);
-    if blend_ms == 0 {
-        cam.destroy();
-    } else {
-        g.after(u64::from(blend_ms) + 120, move |_| {
-            cam.destroy();
-            Ok(())
-        });
-    }
-}
-
-fn deactivate(g: &Game<'_>, shared: &Shared, blend_ms: u32, announce: bool) {
-    let (cam, tick_id, was_enabled) = {
-        let mut st = shared.borrow_mut();
-        let was = st.enabled;
-        st.enabled = false;
-        st.paused_for_cutscene = false;
-        st.attachment = None;
-        st.applied_fov = 0.0;
-        st.applied_near_clip = 0.0;
-        st.far_clip = 0.0;
-        st.last_tick_ms = 0;
-        st.dynamics.reset();
-        st.logged_dynamic_active = false;
-        (st.cam.take(), st.tick.take(), was)
-    };
-
-    if let Some(id) = tick_id {
-        g.cancel(id);
-    }
-
-    if let Some(cam) = cam {
-        release_camera(g, cam, blend_ms);
-    }
-
-    if was_enabled {
-        viper::log!("disabled (restored gameplay camera & base FOV)");
-    }
-    if announce && was_enabled {
-        let _ = g.notify("First Person Camera: OFF");
-    }
-}
-
-fn pause_camera_for_cutscene(g: &Game<'_>, shared: &Shared) {
-    let cam = {
-        let mut st = shared.borrow_mut();
-        st.paused_for_cutscene = true;
-        st.attachment = None;
-        st.dynamics.reset();
-        st.logged_dynamic_active = false;
-        st.cam.take()
-    };
-    if let Some(cam) = cam {
-        release_camera(g, cam, 0);
-    }
-}
-
-fn resume_camera_after_cutscene(g: &Game<'_>, shared: &Shared) -> Result<()> {
-    let me = g.player()?;
-    if me.death_state()?.is_dead() {
-        return Ok(());
-    }
-    let in_vehicle = me.vehicle()?.is_some();
+fn push_config(shared: &Shared) {
     let cfg = shared.borrow().config;
-    let offset = cfg.offset_for(in_vehicle);
-    let gp_view = g.gameplay_camera();
-    let rot = compose_rotation(gp_view.rotation, DrivingOutput::default());
-    let far_clip = g.rendered_clip().1.max(MIN_FAR_CLIP);
-    let start_pos = me.position()? + Vec3::new(0.0, 0.0, offset.z);
-
-    let cam = g.create_camera(start_pos, rot, cfg.fov)?;
-    if let Err(e) = cam.attach_to(&me.entity(), offset) {
-        cam.destroy();
-        return Err(e);
-    }
-    let _ = cam.set_clip(cfg.near_clip, far_clip);
-    if let Err(e) = g.render_cameras(&cam, cfg.blend_ms) {
-        cam.destroy();
-        return Err(e);
-    }
-
-    let entity = me.entity();
-    let now_ms = g.now_ms();
-    let mut st = shared.borrow_mut();
-    st.paused_for_cutscene = false;
-    st.cam = Some(cam);
-    st.attachment = Some(Attachment {
-        ped_addr: entity.address(),
-        ped_slot: entity.slot(),
-        in_vehicle,
-        offset,
-    });
-    st.applied_fov = cfg.fov;
-    st.applied_near_clip = cfg.near_clip;
-    st.far_clip = far_clip;
-    st.last_tick_ms = now_ms;
-    st.dynamics.reset();
-    Ok(())
+    native_hooks::update_config(cfg.to_native_config());
 }
 
-/// Per-frame update (~60 Hz while active): syncs rotation, dynamic driving physics,
-/// FOV, near clip, and vehicle/ped attachment changes.
-fn tick(g: &Game<'_>, shared: &Shared) -> Result<Flow> {
-    let (enabled, paused) = {
-        let st = shared.borrow();
-        (st.enabled, st.paused_for_cutscene)
-    };
-    if !enabled {
+/// Lightweight 60 Hz tick that steps Dynamic Driving Camera physics whenever First Person is
+/// active inside a vehicle (whether entered via native Camera View 4 or the optional hotkey).
+fn driving_tick(g: &Game<'_>, shared: &Shared) -> Result<Flow> {
+    if !native_hooks::is_installed() {
         return Ok(Flow::Stop);
     }
 
-    if g.cutscene_active() {
-        if !paused {
-            pause_camera_for_cutscene(g, shared);
+    if !native_hooks::is_first_person_on() || g.cutscene_active() {
+        let mut st = shared.borrow_mut();
+        if st.prev_in_vehicle || st.logged_dynamic_active {
+            st.dynamics.reset();
+            st.prev_in_vehicle = false;
+            st.logged_dynamic_active = false;
+            native_hooks::clear_driving_frame(false);
         }
-        return Ok(Flow::Continue);
-    } else if paused {
-        let _ = resume_camera_after_cutscene(g, shared);
+        st.last_tick_ms = 0;
         return Ok(Flow::Continue);
     }
 
+    let is_aiming = g.is_aiming();
     let me = match g.player() {
         Ok(p) => p,
-        Err(_) => return Ok(Flow::Continue),
-    };
-    if me.death_state().map(|d| d.is_dead()).unwrap_or(false) {
-        deactivate(g, shared, 0, false);
-        return Ok(Flow::Stop);
-    }
-
-    let cam_handle = match shared.borrow().cam {
-        Some(c) if c.exists() => {
-            if !c.is_rendering() && !g.cameras_rendering() {
-                let _ = g.render_cameras(&c, 0);
-            }
-            c
-        }
-        _ => {
-            if !g.cameras_rendering() {
-                let _ = resume_camera_after_cutscene(g, shared);
-            }
+        Err(_) => {
+            native_hooks::clear_driving_frame(is_aiming);
             return Ok(Flow::Continue);
         }
     };
 
+    let veh_opt = me.vehicle().unwrap_or(None);
+    let in_vehicle = veh_opt.is_some();
+    let cfg = shared.borrow().config;
+
     let now_ms = g.now_ms();
     let dt = {
         let mut st = shared.borrow_mut();
+        if in_vehicle != st.prev_in_vehicle {
+            st.dynamics.reset();
+            st.logged_dynamic_active = false;
+            st.prev_in_vehicle = in_vehicle;
+        }
         let elapsed_ms = if st.last_tick_ms == 0 {
             TICK_MS
         } else {
@@ -730,167 +585,59 @@ fn tick(g: &Game<'_>, shared: &Shared) -> Result<Flow> {
         (elapsed_ms as f32) * 0.001
     };
 
-    let veh_opt = me.vehicle().unwrap_or(None);
-    let in_vehicle = veh_opt.is_some();
-    let cfg = shared.borrow().config;
-    let prev_in_vehicle = shared
-        .borrow()
-        .attachment
-        .map(|a| a.in_vehicle)
-        .unwrap_or(in_vehicle);
+    if let Some(veh) = veh_opt {
+        if cfg.driving.is_enabled() {
+            let veh_ent = veh.entity();
+            if let (Ok(basis), Ok(velocity), Ok(heading)) =
+                (veh_ent.basis(), veh_ent.velocity(), veh_ent.heading())
+            {
+                let sample = DrivingSample {
+                    dt,
+                    basis,
+                    velocity,
+                    heading,
+                    steer_input: controls::value(g, CONTROL_VEH_MOVE_LR),
+                    throttle_input: controls::value(g, controls::VEH_ACCELERATE),
+                    brake_input: controls::value(g, CONTROL_VEH_BRAKE),
+                    look_lr: controls::value(g, controls::LOOK_LR),
+                    look_ud: controls::value(g, controls::LOOK_UD),
+                    is_aiming,
+                };
+                let mut st = shared.borrow_mut();
+                let out = st.dynamics.step(sample, &cfg.driving);
+                if !st.logged_dynamic_active
+                    && (out.fov_delta_deg.abs() > 0.25
+                        || out.yaw_offset_rad.abs() > 0.015
+                        || out.pitch_offset_rad.abs() > 0.008)
+                {
+                    st.logged_dynamic_active = true;
+                    viper::log!(
+                        "dynamic driving active: speed={:.1}m/s fov_delta=+{:.2}° yaw={:.2}° pitch={:.2}° roll={:.2}° shake_z={:.2}mm",
+                        velocity.length(),
+                        out.fov_delta_deg,
+                        out.yaw_offset_rad * RAD_TO_DEG,
+                        out.pitch_offset_rad * RAD_TO_DEG,
+                        out.roll_offset_rad * RAD_TO_DEG,
+                        out.local_offset_delta.z * 1000.0,
+                    );
+                }
+                native_hooks::publish_driving_frame(NativeDrivingFrame {
+                    active: true,
+                    is_aiming,
+                    output: out,
+                });
+                return Ok(Flow::Continue);
+            }
+        }
+    }
 
-    // Guarantee clean reset on any in_vehicle state transition (even if an event was missed).
-    if in_vehicle != prev_in_vehicle {
+    {
         let mut st = shared.borrow_mut();
         st.dynamics.reset();
         st.logged_dynamic_active = false;
-        if !in_vehicle {
-            viper::log!(
-                "exited vehicle -> restored base FOV={:.1}° and on-foot offset",
-                cfg.fov
-            );
-        }
     }
-
-    // Step Dynamic Driving Camera when inside a vehicle and preset != Off.
-    let dyn_out = if let Some(veh) = veh_opt {
-        if cfg.driving.is_enabled() {
-            let veh_ent = veh.entity();
-            match (veh_ent.basis(), veh_ent.velocity(), veh_ent.heading()) {
-                (Ok(basis), Ok(velocity), Ok(heading)) => {
-                    let sample = DrivingSample {
-                        dt,
-                        basis,
-                        velocity,
-                        heading,
-                        steer_input: controls::value(g, CONTROL_VEH_MOVE_LR),
-                        throttle_input: controls::value(g, controls::VEH_ACCELERATE),
-                        brake_input: controls::value(g, CONTROL_VEH_BRAKE),
-                        look_lr: controls::value(g, controls::LOOK_LR),
-                        look_ud: controls::value(g, controls::LOOK_UD),
-                        is_aiming: g.is_aiming(),
-                    };
-                    let mut st = shared.borrow_mut();
-                    let out = st.dynamics.step(sample, &cfg.driving);
-                    if !st.logged_dynamic_active
-                        && (out.fov_delta_deg.abs() > 0.25
-                            || out.yaw_offset_rad.abs() > 0.015
-                            || out.pitch_offset_rad.abs() > 0.008)
-                    {
-                        st.logged_dynamic_active = true;
-                        viper::log!(
-                            "dynamic driving active: speed={:.1}m/s fov={:.2}° (+{:.2}°) yaw={:.2}° pitch={:.2}° roll={:.2}° shake_z={:.2}mm",
-                            velocity.length(),
-                            compose_fov(cfg.fov, out.fov_delta_deg),
-                            out.fov_delta_deg,
-                            out.yaw_offset_rad * RAD_TO_DEG,
-                            out.pitch_offset_rad * RAD_TO_DEG,
-                            out.roll_offset_rad * RAD_TO_DEG,
-                            out.local_offset_delta.z * 1000.0,
-                        );
-                    }
-                    out
-                }
-                _ => DrivingOutput::default(),
-            }
-        } else {
-            shared.borrow_mut().dynamics.reset();
-            DrivingOutput::default()
-        }
-    } else {
-        DrivingOutput::default()
-    };
-
-    // Update attachment offset if ped, vehicle state, or dynamic head offset changed.
-    let entity = me.entity();
-    let desired_offset = cfg.offset_for(in_vehicle) + dyn_out.local_offset_delta;
-    let desired_attach = Attachment {
-        ped_addr: entity.address(),
-        ped_slot: entity.slot(),
-        in_vehicle,
-        offset: desired_offset,
-    };
-
-    let needs_reattach = match shared.borrow().attachment {
-        Some(prev) => {
-            prev.ped_addr != desired_attach.ped_addr
-                || prev.ped_slot != desired_attach.ped_slot
-                || prev.in_vehicle != desired_attach.in_vehicle
-                || !vec3_approx_eq(prev.offset, desired_attach.offset)
-        }
-        None => true,
-    };
-    if needs_reattach && cam_handle.attach_to(&entity, desired_attach.offset).is_ok() {
-        shared.borrow_mut().attachment = Some(desired_attach);
-    }
-
-    // Apply live effective FOV & near-clip updates cleanly.
-    let target_fov = compose_fov(cfg.fov, dyn_out.fov_delta_deg);
-    let (applied_fov, applied_near_clip, far_clip) = {
-        let st = shared.borrow();
-        (st.applied_fov, st.applied_near_clip, st.far_clip)
-    };
-    if !approx_eq(applied_fov, target_fov) && cam_handle.set_fov(target_fov).is_ok() {
-        shared.borrow_mut().applied_fov = target_fov;
-    }
-    if !approx_eq(applied_near_clip, cfg.near_clip)
-        && cam_handle
-            .set_clip(cfg.near_clip, far_clip.max(MIN_FAR_CLIP))
-            .is_ok()
-    {
-        shared.borrow_mut().applied_near_clip = cfg.near_clip;
-    }
-
-    // Mirror gameplay camera rotation + dynamic driving offsets.
-    let gp_view = g.gameplay_camera();
-    let final_rot = compose_rotation(gp_view.rotation, dyn_out);
-    let _ = cam_handle.set_rotation(final_rot);
-
+    native_hooks::clear_driving_frame(is_aiming);
     Ok(Flow::Continue)
-}
-
-/// Immediately applies current config to the active camera if enabled.
-fn apply_config_if_active(g: &Game<'_>, shared: &Shared) -> Result<()> {
-    let (enabled, cam_opt, cfg, far_clip, dyn_out) = {
-        let st = shared.borrow();
-        (
-            st.enabled,
-            st.cam,
-            st.config,
-            st.far_clip,
-            st.dynamics.last_output(),
-        )
-    };
-    if !enabled {
-        return Ok(());
-    }
-    let Some(cam) = cam_opt else {
-        return Ok(());
-    };
-    let me = g.player()?;
-    let in_vehicle = me.vehicle()?.is_some();
-    let active_out = if in_vehicle && cfg.driving.is_enabled() {
-        dyn_out
-    } else {
-        DrivingOutput::default()
-    };
-    let offset = cfg.offset_for(in_vehicle) + active_out.local_offset_delta;
-    let entity = me.entity();
-    let _ = cam.attach_to(&entity, offset);
-    let target_fov = compose_fov(cfg.fov, active_out.fov_delta_deg);
-    let _ = cam.set_fov(target_fov);
-    let _ = cam.set_clip(cfg.near_clip, far_clip.max(MIN_FAR_CLIP));
-
-    let mut st = shared.borrow_mut();
-    st.attachment = Some(Attachment {
-        ped_addr: entity.address(),
-        ped_slot: entity.slot(),
-        in_vehicle,
-        offset,
-    });
-    st.applied_fov = target_fov;
-    st.applied_near_clip = cfg.near_clip;
-    Ok(())
 }
 
 // --- In-game Config Menu ---------------------------------------------------------------------------
@@ -903,36 +650,36 @@ impl ConfigMenu {
     fn main_rows(&self) -> Vec<Row> {
         let st = self.state.borrow();
         let cfg = st.config;
-        let blend_detail = if cfg.blend_ms == 0 {
-            String::from("Instant")
+        let fp_on = native_hooks::is_first_person_on();
+        let view4_desc = if native_hooks::is_yielded_to_bbc() {
+            "Auto-yielded to bbc_mods.dll First Person hook (zero conflict)."
         } else {
-            format!("{} ms", cfg.blend_ms)
+            "Adds First Person as View 4 in GTA VI's camera selector (Hold D-Pad Down + X / Z)."
         };
         vec![
-            Row::toggle("First-Person View", st.enabled)
-                .description("Switch between first-person and third-person view."),
+            Row::toggle("First-Person View", fp_on)
+                .description("Switch between first-person and third-person immediately."),
+            Row::toggle("Native Camera View 4", cfg.native_view4 && !native_hooks::is_yielded_to_bbc())
+                .description(view4_desc),
             Row::submenu("Dynamic Driving Camera")
                 .detail(cfg.driving.preset.label())
                 .description("Presets & sliders for drift look-ahead, speed FOV, pitch impulse, and road shake."),
             Row::submenu("Field of View")
-                .detail(format!("{:.0}°", cfg.fov))
-                .description("Adjust base first-person FOV (65° to 105°)."),
+                .detail(cfg.fov_label())
+                .description("Game Default (0°) or custom vertical FOV (60° to 105°); scopes & ADS always zoom natively."),
             Row::submenu("On-Foot Eye Offsets")
-                .detail(format!("{:+.2}m / {:+.2}m", cfg.foot_height, cfg.foot_forward))
-                .description("Fine-tune eye height and forward position on foot."),
+                .detail(format!("{:+.2}m / {:+.2}m", cfg.head_foot_up, cfg.head_foot_forward))
+                .description("Fine-tune eye up and forward position relative to head bone (skel_head)."),
             Row::submenu("Vehicle Eye Offsets")
-                .detail(format!("{:+.2}m / {:+.2}m", cfg.veh_height, cfg.veh_forward))
-                .description("Fine-tune seated eye height and forward position in vehicles."),
+                .detail(format!("{:+.2}m / {:+.2}m", cfg.head_veh_up, cfg.head_veh_forward))
+                .description("Fine-tune seated eye up and forward position relative to head bone."),
             Row::submenu("Near Clip Plane")
                 .detail(format!("{:.2} m", cfg.near_clip))
-                .description("Distance before geometry clips near the lens."),
-            Row::action("Transition Blend")
-                .detail(blend_detail)
-                .description("Cycle smooth blend duration when toggling view."),
+                .description("Distance before geometry clips near the lens (default 0.06 m)."),
             Row::action("Save Settings")
-                .description("Persist all camera and Dynamic Driving settings to settings.toml."),
+                .description("Persist all camera, View 4, and Dynamic Driving settings to settings.toml."),
             Row::action("Reset Defaults")
-                .description("Restore default FOV, eye offsets, and Dynamic Driving preset."),
+                .description("Restore default View 4, optics, eye offsets, and Dynamic Driving preset."),
         ]
     }
 
@@ -975,7 +722,12 @@ impl ConfigMenu {
             .iter()
             .map(|&preset| {
                 let mark = if (current - preset).abs() < 0.5 { "*" } else { "" };
-                Row::action(format!("{:.0}°", preset))
+                let label = if preset <= 0.0 {
+                    String::from("Game Default (0°)")
+                } else {
+                    format!("{:.0}°", preset)
+                };
+                Row::action(label)
                     .detail(mark)
                     .description("Set base first-person vertical field of view.")
             })
@@ -985,42 +737,42 @@ impl ConfigMenu {
     fn foot_rows(&self) -> Vec<Row> {
         let cfg = self.state.borrow().config;
         vec![
-            Row::action("Eye Height +0.02 m")
-                .detail(format!("{:+.2} m", cfg.foot_height))
-                .description("Raise on-foot eye height."),
-            Row::action("Eye Height -0.02 m")
-                .detail(format!("{:+.2} m", cfg.foot_height))
-                .description("Lower on-foot eye height."),
-            Row::action("Eye Forward +0.02 m")
-                .detail(format!("{:+.2} m", cfg.foot_forward))
+            Row::action("Eye Up +0.01 m")
+                .detail(format!("{:+.2} m", cfg.head_foot_up))
+                .description("Raise on-foot eye height relative to skel_head."),
+            Row::action("Eye Up -0.01 m")
+                .detail(format!("{:+.2} m", cfg.head_foot_up))
+                .description("Lower on-foot eye height relative to skel_head."),
+            Row::action("Eye Forward +0.01 m")
+                .detail(format!("{:+.2} m", cfg.head_foot_forward))
                 .description("Move on-foot eye position forward."),
-            Row::action("Eye Forward -0.02 m")
-                .detail(format!("{:+.2} m", cfg.foot_forward))
+            Row::action("Eye Forward -0.01 m")
+                .detail(format!("{:+.2} m", cfg.head_foot_forward))
                 .description("Move on-foot eye position back."),
             Row::action("Reset On-Foot Offsets")
-                .detail(format!("{:+.2} / {:+.2}", DEFAULT_FOOT_HEIGHT, DEFAULT_FOOT_FORWARD))
-                .description("Restore default on-foot eye offsets."),
+                .detail(format!("{:+.2} / {:+.2}", DEFAULT_HEAD_FOOT_UP, DEFAULT_HEAD_FOOT_FORWARD))
+                .description("Restore default on-foot head-bone offsets."),
         ]
     }
 
     fn veh_rows(&self) -> Vec<Row> {
         let cfg = self.state.borrow().config;
         vec![
-            Row::action("Seated Height +0.02 m")
-                .detail(format!("{:+.2} m", cfg.veh_height))
-                .description("Raise seated eye height inside vehicles."),
-            Row::action("Seated Height -0.02 m")
-                .detail(format!("{:+.2} m", cfg.veh_height))
-                .description("Lower seated eye height inside vehicles."),
-            Row::action("Seated Forward +0.02 m")
-                .detail(format!("{:+.2} m", cfg.veh_forward))
-                .description("Move seated camera closer to the steering wheel."),
-            Row::action("Seated Forward -0.02 m")
-                .detail(format!("{:+.2} m", cfg.veh_forward))
-                .description("Move seated camera back toward the headrest."),
+            Row::action("Seated Up +0.01 m")
+                .detail(format!("{:+.2} m", cfg.head_veh_up))
+                .description("Raise seated eye height relative to skel_head."),
+            Row::action("Seated Up -0.01 m")
+                .detail(format!("{:+.2} m", cfg.head_veh_up))
+                .description("Lower seated eye height relative to skel_head."),
+            Row::action("Seated Forward +0.01 m")
+                .detail(format!("{:+.2} m", cfg.head_veh_forward))
+                .description("Move seated camera forward toward windshield."),
+            Row::action("Seated Forward -0.01 m")
+                .detail(format!("{:+.2} m", cfg.head_veh_forward))
+                .description("Move seated camera back toward headrest."),
             Row::action("Reset Vehicle Offsets")
-                .detail(format!("{:+.2} / {:+.2}", DEFAULT_VEH_HEIGHT, DEFAULT_VEH_FORWARD))
-                .description("Restore default seated vehicle offsets."),
+                .detail(format!("{:+.2} / {:+.2}", DEFAULT_HEAD_VEH_UP, DEFAULT_HEAD_VEH_FORWARD))
+                .description("Restore default seated vehicle head-bone offsets."),
         ]
     }
 
@@ -1029,7 +781,7 @@ impl ConfigMenu {
         NEAR_CLIP_PRESETS
             .iter()
             .map(|&(label, value)| {
-                let mark = if (current - value).abs() < 0.015 { "*" } else { "" };
+                let mark = if (current - value).abs() < 0.01 { "*" } else { "" };
                 Row::action(label)
                     .detail(mark)
                     .description("Adjust camera near clip plane distance.")
@@ -1068,8 +820,26 @@ impl MenuHandler for ConfigMenu {
                 row: 0,
                 on,
             } => {
-                if on != self.state.borrow().enabled {
+                if on != native_hooks::is_first_person_on() {
                     toggle_first_person(g, &self.state)?;
+                }
+                self.refresh_current_page(menu);
+            }
+            MenuEvent::Toggled {
+                page: PAGE_MAIN,
+                row: 1,
+                on,
+            } => {
+                if native_hooks::is_yielded_to_bbc() {
+                    let _ = g.notify("First Person Camera: yielded to BBC First Person");
+                } else {
+                    self.state.borrow_mut().config.native_view4 = on;
+                    push_config(&self.state);
+                    let _ = g.notify(if on {
+                        "Native Camera View 4: ON (Hold D-Pad Down + X / Z)"
+                    } else {
+                        "Native Camera View 4: OFF"
+                    });
                 }
                 self.refresh_current_page(menu);
             }
@@ -1077,28 +847,23 @@ impl MenuHandler for ConfigMenu {
                 page: PAGE_MAIN,
                 row,
             } => match row {
-                1 => menu.push(Page::new(
+                2 => menu.push(Page::new(
                     PAGE_DRIVING,
                     "Dynamic Driving Camera",
                     self.driving_rows(),
                 )),
-                2 => menu.push(Page::new(PAGE_FOV, "Field of View", self.fov_rows())),
-                3 => menu.push(Page::new(
+                3 => menu.push(Page::new(PAGE_FOV, "Field of View", self.fov_rows())),
+                4 => menu.push(Page::new(
                     PAGE_FOOT,
                     "On-Foot Eye Offsets",
                     self.foot_rows(),
                 )),
-                4 => menu.push(Page::new(
+                5 => menu.push(Page::new(
                     PAGE_VEH,
                     "Vehicle Eye Offsets",
                     self.veh_rows(),
                 )),
-                5 => menu.push(Page::new(PAGE_CLIP, "Near Clip Plane", self.clip_rows())),
-                6 => {
-                    let next = self.state.borrow().config.next_blend_ms();
-                    self.state.borrow_mut().config.blend_ms = next;
-                    self.refresh_current_page(menu);
-                }
+                6 => menu.push(Page::new(PAGE_CLIP, "Near Clip Plane", self.clip_rows())),
                 7 => {
                     let cfg = self.state.borrow().config;
                     cfg.save_to_settings(g)?;
@@ -1110,7 +875,7 @@ impl MenuHandler for ConfigMenu {
                         st.config = Config::default();
                         st.dynamics.reset();
                     }
-                    apply_config_if_active(g, &self.state)?;
+                    push_config(&self.state);
                     self.refresh_current_page(menu);
                     let _ = g.notify("First Person Camera: defaults restored");
                 }
@@ -1128,6 +893,7 @@ impl MenuHandler for ConfigMenu {
                             st.config.driving.apply_preset(next);
                             if next == DrivingPreset::Off {
                                 st.dynamics.reset();
+                                native_hooks::clear_driving_frame(false);
                             }
                             st.logged_dynamic_active = false;
                         }
@@ -1167,7 +933,6 @@ impl MenuHandler for ConfigMenu {
                     }
                     st.config = st.config.clamped();
                 }
-                apply_config_if_active(g, &self.state)?;
                 self.refresh_current_page(menu);
             }
             MenuEvent::Selected {
@@ -1176,7 +941,7 @@ impl MenuHandler for ConfigMenu {
             } => {
                 if let Some(&fov) = FOV_PRESETS.get(row) {
                     self.state.borrow_mut().config.fov = fov;
-                    apply_config_if_active(g, &self.state)?;
+                    push_config(&self.state);
                     self.refresh_current_page(menu);
                 }
             }
@@ -1187,19 +952,19 @@ impl MenuHandler for ConfigMenu {
                 {
                     let mut st = self.state.borrow_mut();
                     match row {
-                        0 => st.config.foot_height += 0.02,
-                        1 => st.config.foot_height -= 0.02,
-                        2 => st.config.foot_forward += 0.02,
-                        3 => st.config.foot_forward -= 0.02,
+                        0 => st.config.head_foot_up += 0.01,
+                        1 => st.config.head_foot_up -= 0.01,
+                        2 => st.config.head_foot_forward += 0.01,
+                        3 => st.config.head_foot_forward -= 0.01,
                         4 => {
-                            st.config.foot_height = DEFAULT_FOOT_HEIGHT;
-                            st.config.foot_forward = DEFAULT_FOOT_FORWARD;
+                            st.config.head_foot_up = DEFAULT_HEAD_FOOT_UP;
+                            st.config.head_foot_forward = DEFAULT_HEAD_FOOT_FORWARD;
                         }
                         _ => {}
                     }
                     st.config = st.config.clamped();
                 }
-                apply_config_if_active(g, &self.state)?;
+                push_config(&self.state);
                 self.refresh_current_page(menu);
             }
             MenuEvent::Selected {
@@ -1209,19 +974,19 @@ impl MenuHandler for ConfigMenu {
                 {
                     let mut st = self.state.borrow_mut();
                     match row {
-                        0 => st.config.veh_height += 0.02,
-                        1 => st.config.veh_height -= 0.02,
-                        2 => st.config.veh_forward += 0.02,
-                        3 => st.config.veh_forward -= 0.02,
+                        0 => st.config.head_veh_up += 0.01,
+                        1 => st.config.head_veh_up -= 0.01,
+                        2 => st.config.head_veh_forward += 0.01,
+                        3 => st.config.head_veh_forward -= 0.01,
                         4 => {
-                            st.config.veh_height = DEFAULT_VEH_HEIGHT;
-                            st.config.veh_forward = DEFAULT_VEH_FORWARD;
+                            st.config.head_veh_up = DEFAULT_HEAD_VEH_UP;
+                            st.config.head_veh_forward = DEFAULT_HEAD_VEH_FORWARD;
                         }
                         _ => {}
                     }
                     st.config = st.config.clamped();
                 }
-                apply_config_if_active(g, &self.state)?;
+                push_config(&self.state);
                 self.refresh_current_page(menu);
             }
             MenuEvent::Selected {
@@ -1230,7 +995,7 @@ impl MenuHandler for ConfigMenu {
             } => {
                 if let Some(&(_, value)) = NEAR_CLIP_PRESETS.get(row) {
                     self.state.borrow_mut().config.near_clip = value;
-                    apply_config_if_active(g, &self.state)?;
+                    push_config(&self.state);
                     self.refresh_current_page(menu);
                 }
             }
@@ -1253,9 +1018,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_uses_dynamic_preset() {
+    fn default_config_enables_native_view4_and_dynamic_preset() {
         let cfg = Config::default();
-        assert_eq!(cfg.fov, DEFAULT_FOV);
+        assert!(cfg.native_view4);
+        assert_eq!(cfg.fov, 0.0);
+        assert_eq!(cfg.head_foot_up, DEFAULT_HEAD_FOOT_UP);
+        assert_eq!(cfg.head_foot_forward, DEFAULT_HEAD_FOOT_FORWARD);
+        assert_eq!(cfg.head_veh_up, DEFAULT_HEAD_VEH_UP);
+        assert_eq!(cfg.head_veh_forward, DEFAULT_HEAD_VEH_FORWARD);
+        assert_eq!(cfg.near_clip, DEFAULT_NEAR_CLIP);
         assert_eq!(cfg.driving.preset, DrivingPreset::Dynamic);
         assert_eq!(cfg.driving.look_ahead_pct, 100);
         assert_eq!(cfg.driving.speed_fov_deg, 10.0);
@@ -1264,21 +1035,26 @@ mod tests {
     }
 
     #[test]
-    fn config_lookup_applies_preset_then_overrides() {
+    fn config_lookup_applies_view4_and_preset_overrides() {
         let subtle = Config::from_lookup(|k| match k {
+            "native_view4" => Some("false"),
             "driving_preset" => Some("subtle"),
             _ => None,
         });
+        assert!(!subtle.native_view4);
         assert_eq!(subtle.driving, DrivingPreset::Subtle.defaults());
 
         let custom = Config::from_lookup(|k| match k {
             "fov" => Some("90"),
+            "head_foot_up" => Some("0.08"),
             "driving_preset" => Some("motorsport"),
             "shake_pct" => Some("40"),
             "speed_fov_deg" => Some("14"),
             _ => None,
         });
+        assert!(custom.native_view4);
         assert_eq!(custom.fov, 90.0);
+        assert_eq!(custom.head_foot_up, 0.08);
         assert_eq!(custom.driving.preset, DrivingPreset::Motorsport);
         assert_eq!(custom.driving.look_ahead_pct, 145);
         assert_eq!(custom.driving.shake_pct, 40);
@@ -1288,13 +1064,13 @@ mod tests {
     #[test]
     fn config_clamps_extreme_and_nan_values() {
         let cfg = Config {
+            native_view4: true,
             fov: f32::NAN,
-            foot_height: 99.0,
-            foot_forward: -5.0,
-            veh_height: -1.0,
-            veh_forward: 4.0,
+            head_foot_up: 99.0,
+            head_foot_forward: -5.0,
+            head_veh_up: -1.0,
+            head_veh_forward: 4.0,
             near_clip: 0.001,
-            blend_ms: 9999,
             driving: DrivingConfig {
                 preset: DrivingPreset::Dynamic,
                 look_ahead_pct: 999,
@@ -1306,40 +1082,20 @@ mod tests {
         .clamped();
 
         assert_eq!(cfg.fov, DEFAULT_FOV);
-        assert_eq!(cfg.foot_height, MAX_FOOT_HEIGHT);
-        assert_eq!(cfg.foot_forward, MIN_FOOT_FORWARD);
-        assert_eq!(cfg.veh_height, MIN_VEH_HEIGHT);
-        assert_eq!(cfg.veh_forward, MAX_VEH_FORWARD);
+        assert_eq!(cfg.head_foot_up, MAX_HEAD_UP);
+        assert_eq!(cfg.head_foot_forward, MIN_HEAD_FORWARD);
+        assert_eq!(cfg.head_veh_up, MIN_HEAD_UP);
+        assert_eq!(cfg.head_veh_forward, MAX_HEAD_FORWARD);
         assert_eq!(cfg.near_clip, MIN_NEAR_CLIP);
-        assert_eq!(cfg.blend_ms, MAX_BLEND_MS);
         assert_eq!(cfg.driving.look_ahead_pct, MAX_LOOK_AHEAD_PCT);
         assert_eq!(cfg.driving.speed_fov_deg, MAX_SPEED_FOV_DEG);
         assert_eq!(cfg.driving.impulse_pct, MAX_IMPULSE_PCT);
         assert_eq!(cfg.driving.shake_pct, MAX_SHAKE_PCT);
-    }
 
-    #[test]
-    fn compose_rotation_and_fov_clamp_safely() {
-        let base = Rotation {
-            pitch: 1.45,
-            roll: 0.5,
-            yaw: 3.10,
-        };
-        let out = DrivingOutput {
-            yaw_offset_rad: 0.25,
-            pitch_offset_rad: 0.20,
-            roll_offset_rad: 0.50,
-            fov_delta_deg: 25.0,
-            local_offset_delta: Vec3::ZERO,
-            shift_detected: false,
-        };
-        let rot = compose_rotation(base, out);
-        assert_eq!(rot.pitch, MAX_PITCH_RAD);
-        assert_eq!(rot.roll, MAX_ROLL_RAD);
-        assert!(rot.yaw >= -core::f32::consts::PI && rot.yaw <= core::f32::consts::PI);
-
-        assert_eq!(compose_fov(105.0, 25.0), MAX_EFFECTIVE_FOV);
-        assert_eq!(compose_fov(65.0, -20.0), MIN_EFFECTIVE_FOV);
-        assert_eq!(compose_fov(80.0, f32::NAN), 80.0);
+        // Positive custom FOV below MIN_CUSTOM_FOV clamps up to MIN_CUSTOM_FOV; 0 stays Game Default.
+        assert_eq!(clamp_fov(0.0), 0.0);
+        assert_eq!(clamp_fov(-10.0), 0.0);
+        assert_eq!(clamp_fov(45.0), MIN_CUSTOM_FOV);
+        assert_eq!(clamp_fov(140.0), MAX_CUSTOM_FOV);
     }
 }

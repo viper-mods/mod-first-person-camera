@@ -2,6 +2,6 @@ id = "first-person-camera"
 dll = "viper_first_person_camera.dll"
 ui = "viper_first_person_camera.ui.html"
 name = "First Person Camera"
-description = "First-person camera on foot and in vehicles with Dynamic Driving Camera (drift look-ahead, speed FOV, braking/acceleration/shift pitch inertia, and road micro-shake)."
+description = "Native Camera View 4 first-person on foot and in vehicles (Hold D-Pad Down + X / Z, zero extra hotkey needed, stays active while aiming, shooting, and entering/exiting cars) with Dynamic Driving Camera (drift look-ahead, speed FOV, braking/acceleration/shift pitch inertia, and road micro-shake)."
 license = "GPL-3.0-or-later"
 abi = 2
