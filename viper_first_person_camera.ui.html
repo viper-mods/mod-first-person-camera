@@ -304,7 +304,7 @@
         <h1>First Person Camera</h1>
         <p>Native Camera View 4 on foot and in vehicles with Dynamic Driving Camera physics.</p>
       </div>
-      <span class="badge" id="versionBadge">v0.2.0</span>
+      <span class="badge" id="versionBadge">v0.2.1-beta.1</span>
     </div>
 
     <div class="card">
@@ -322,8 +322,18 @@
           <span class="track"><span class="thumb"></span></span>
         </label>
       </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <span class="row-label">Yield to BBC Mods First Person</span>
+          <span class="sub">Leave OFF (recommended) to chain cleanly onto bbc_mods.dll when BBC First Person is turned OFF in Pause Menu &rarr; Mod Settings &rarr; First Person. Turn ON if you prefer BBC's First Person.</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="yield_to_bbc_mods" />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
       <div class="pill-hint">
-        <strong>Controls:</strong> Hold <strong>D-Pad Down + X</strong> (controller) or hold <strong>Z</strong> / <strong>Down Arrow + Space</strong> (keyboard) to cycle <em>View 1 &rarr; View 2 &rarr; View 3 &rarr; View 4 (First Person) &rarr; View 1</em>. Automatically yields cleanly if BBC First Person is active.
+        <strong>Controls:</strong> Hold <strong>D-Pad Down + X</strong> (controller) or hold <strong>Z</strong> / <strong>Down Arrow + Space</strong> (keyboard) to cycle <em>View 1 &rarr; View 2 &rarr; View 3 &rarr; View 4 (First Person) &rarr; View 1</em>. Chains cleanly with BBC Mods when BBC First Person is OFF in Mod Settings.
       </div>
     </div>
 
@@ -472,6 +482,7 @@
         keys: {},
         mod: {
           native_view4: true,
+          yield_to_bbc_mods: false,
           fov: 0,
           head_foot_up: 0.06,
           head_foot_forward: 0.11,
@@ -561,6 +572,7 @@
         preservedKeys = Object.assign({}, keys);
         $('key_toggle').value = typeof keys.toggle === 'string' ? keys.toggle : '';
         $('native_view4').checked = boolVal(mod.native_view4, DEFAULTS.mod.native_view4);
+        $('yield_to_bbc_mods').checked = boolVal(mod.yield_to_bbc_mods, DEFAULTS.mod.yield_to_bbc_mods);
 
         const loadedFov = num(mod.fov, DEFAULTS.mod.fov);
         if (loadedFov > 0) {
@@ -605,6 +617,7 @@
           keys: nextKeys,
           mod: {
             native_view4: Boolean($('native_view4').checked),
+            yield_to_bbc_mods: Boolean($('yield_to_bbc_mods').checked),
             fov: fovVal,
             head_foot_up: Number(num($('head_foot_up').value, DEFAULTS.mod.head_foot_up).toFixed(2)),
             head_foot_forward: Number(num($('head_foot_forward').value, DEFAULTS.mod.head_foot_forward).toFixed(2)),
@@ -634,7 +647,7 @@
         });
       });
 
-      ['native_view4', 'custom_fov_enabled'].forEach((id) => {
+      ['native_view4', 'yield_to_bbc_mods', 'custom_fov_enabled'].forEach((id) => {
         $(id).addEventListener('change', () => {
           updateReadouts();
           setStatus('Unsaved changes', 'warn');

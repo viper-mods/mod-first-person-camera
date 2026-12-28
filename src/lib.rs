@@ -8,7 +8,8 @@
 //! | `menu`                                             | Key Bindings | Open the in-game First Person Camera menu                           |
 //!
 //! First Person stays active while aiming, shooting, and getting in/out of vehicles, and
-//! automatically yields cleanly if `bbc_mods.dll`'s First Person hook is already active.
+//! chains cleanly onto `bbc_mods.dll`'s First Person hooks when BBC First Person is turned OFF
+//! in Pause Menu > Mod Settings > First Person (or set `yield_to_bbc_mods = true` to yield).
 //!
 //! All settings are configurable via the VIper Launcher settings UI
 //! (`viper_first_person_camera.ui.html`), `[mod]` in `mods/viper_first_person_camera.toml`,
@@ -96,6 +97,9 @@ const PAGE_CLIP: u32 = 6;
 struct Config {
     /// Integrate First Person as Camera View 4 in GTA VI's built-in camera selector (default ON).
     native_view4: bool,
+    /// When `true`, yield cleanly if `bbc_mods.dll` has placed its First Person hooks.
+    /// Defaults to `false` so chaining works seamlessly when BBC First Person is turned OFF.
+    yield_to_bbc_mods: bool,
     /// Base vertical FOV in degrees (`0.0` = Game Default, or `60.0..=105.0`).
     fov: f32,
     /// On-foot vertical offset from `skel_head` (metres).
@@ -116,6 +120,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             native_view4: true,
+            yield_to_bbc_mods: false,
             fov: DEFAULT_FOV,
             head_foot_up: DEFAULT_HEAD_FOOT_UP,
             head_foot_forward: DEFAULT_HEAD_FOOT_FORWARD,
@@ -131,6 +136,9 @@ impl Config {
     fn apply_lookup<'a>(&mut self, mut get: impl FnMut(&str) -> Option<&'a str>) {
         if let Some(v) = parse_bool_setting(get("native_view4")) {
             self.native_view4 = v;
+        }
+        if let Some(v) = parse_bool_setting(get("yield_to_bbc_mods")) {
+            self.yield_to_bbc_mods = v;
         }
         if let Some(v) = parse_f32_setting(get("fov")) {
             self.fov = v;
@@ -187,6 +195,7 @@ impl Config {
         let s = g.settings();
         let keys = [
             "native_view4",
+            "yield_to_bbc_mods",
             "fov",
             "head_foot_up",
             "head_foot_forward",
@@ -234,6 +243,7 @@ impl Config {
     fn to_native_config(&self) -> NativeCameraConfig {
         NativeCameraConfig {
             native_view4: self.native_view4,
+            yield_to_bbc_mods: self.yield_to_bbc_mods,
             fov: self.fov,
             foot_up: self.head_foot_up,
             foot_forward: self.head_foot_forward,
@@ -254,6 +264,7 @@ impl Config {
     fn save_to_settings(&self, g: &Game<'_>) -> Result<()> {
         let s = g.settings();
         s.set("native_view4", self.native_view4)?;
+        s.set("yield_to_bbc_mods", self.yield_to_bbc_mods)?;
         s.set("fov", format!("{:.1}", self.fov))?;
         s.set("head_foot_up", format!("{:.2}", self.head_foot_up))?;
         s.set("head_foot_forward", format!("{:.2}", self.head_foot_forward))?;
@@ -379,7 +390,7 @@ fn register(m: &mut Mod) {
             }
             Ok(InstallOutcome::YieldedToBbc) => {
                 viper::log!(
-                    "First Person Camera v{}: auto-yielded cleanly to active bbc_mods.dll First Person hook",
+                    "First Person Camera v{}: yielded to bbc_mods.dll (yield_to_bbc_mods=true)",
                     env!("CARGO_PKG_VERSION"),
                 );
             }
@@ -480,12 +491,14 @@ fn register(m: &mut Mod) {
             let in_veh = native_hooks::is_in_vehicle();
             let eff_fov = native_hooks::applied_fov();
             let msg = format!(
-                "enabled={} native_view4={} hooks={} chained={} yielded_to_bbc={} in_vehicle={} preset={} fov={:.2} base_fov={:.1} yaw_deg={:.2} pitch_deg={:.2} roll_deg={:.2} shake_mm={:.2} look_auth={:.2}",
+                "enabled={} native_view4={} hooks={} chained={} yielded_to_bbc={} yield_to_bbc_mods={} bbc_hooks_detected={} in_vehicle={} preset={} fov={:.2} base_fov={:.1} yaw_deg={:.2} pitch_deg={:.2} roll_deg={:.2} shake_mm={:.2} look_auth={:.2}",
                 fp_on,
                 st.config.native_view4,
                 native_hooks::hooks_placed(),
                 native_hooks::is_chained(),
                 native_hooks::is_yielded_to_bbc(),
+                st.config.yield_to_bbc_mods,
+                native_hooks::is_bbc_hooks_detected(),
                 in_veh,
                 st.config.driving.preset.key(),
                 if fp_on && eff_fov > 0.0 { eff_fov } else { st.config.fov },
@@ -652,7 +665,7 @@ impl ConfigMenu {
         let cfg = st.config;
         let fp_on = native_hooks::is_first_person_on();
         let view4_desc = if native_hooks::is_yielded_to_bbc() {
-            "Auto-yielded to bbc_mods.dll First Person hook (zero conflict)."
+            "Yielded to bbc_mods.dll (turn OFF 'Yield to BBC Mods' below to chain cleanly)."
         } else {
             "Adds First Person as View 4 in GTA VI's camera selector (Hold D-Pad Down + X / Z)."
         };
@@ -661,6 +674,8 @@ impl ConfigMenu {
                 .description("Switch between first-person and third-person immediately."),
             Row::toggle("Native Camera View 4", cfg.native_view4 && !native_hooks::is_yielded_to_bbc())
                 .description(view4_desc),
+            Row::toggle("Yield to BBC Mods", cfg.yield_to_bbc_mods)
+                .description("OFF (default): chains cleanly with bbc_mods.dll when BBC First Person is OFF. ON: yields to BBC."),
             Row::submenu("Dynamic Driving Camera")
                 .detail(cfg.driving.preset.label())
                 .description("Presets & sliders for drift look-ahead, speed FOV, pitch impulse, and road shake."),
@@ -843,33 +858,80 @@ impl MenuHandler for ConfigMenu {
                 }
                 self.refresh_current_page(menu);
             }
+            MenuEvent::Toggled {
+                page: PAGE_MAIN,
+                row: 2,
+                on,
+            } => {
+                self.state.borrow_mut().config.yield_to_bbc_mods = on;
+                let cfg = self.state.borrow().config;
+                if on && native_hooks::is_bbc_hooks_detected() {
+                    if let Some(id) = self.state.borrow_mut().tick.take() {
+                        g.cancel(id);
+                    }
+                    self.state.borrow_mut().dynamics.reset();
+                    native_hooks::yield_to_bbc();
+                    let _ = g.notify("First Person Camera: yielded to BBC Mods");
+                } else if !on && native_hooks::is_yielded_to_bbc() {
+                    match native_hooks::install(cfg.to_native_config()) {
+                        Ok(InstallOutcome::Installed { hooks_placed, chained }) => {
+                            let prev = self.state.borrow_mut().tick.take();
+                            if let Some(id) = prev {
+                                g.cancel(id);
+                            }
+                            let s_tick = self.state.clone();
+                            let tick_id = g.every(TICK_MS, move |g| driving_tick(g, &s_tick));
+                            self.state.borrow_mut().tick = Some(tick_id);
+                            viper::log!(
+                                "First Person Camera: re-enabled live ({hooks_placed}/4 hooks, chained={chained})"
+                            );
+                            let _ = g.notify("First Person Camera: active (chained with BBC Mods)");
+                        }
+                        Ok(_) => {
+                            let _ = g.notify("First Person Camera: hooks unavailable");
+                        }
+                        Err(e) => {
+                            viper::log!("First Person Camera: live re-enable failed ({e})");
+                            let _ = g.notify("First Person Camera: failed to chain hooks (see log)");
+                        }
+                    }
+                } else {
+                    push_config(&self.state);
+                    let _ = g.notify(if on {
+                        "Yield to BBC Mods: ON"
+                    } else {
+                        "Yield to BBC Mods: OFF (chain cleanly)"
+                    });
+                }
+                self.refresh_current_page(menu);
+            }
             MenuEvent::Selected {
                 page: PAGE_MAIN,
                 row,
             } => match row {
-                2 => menu.push(Page::new(
+                3 => menu.push(Page::new(
                     PAGE_DRIVING,
                     "Dynamic Driving Camera",
                     self.driving_rows(),
                 )),
-                3 => menu.push(Page::new(PAGE_FOV, "Field of View", self.fov_rows())),
-                4 => menu.push(Page::new(
+                4 => menu.push(Page::new(PAGE_FOV, "Field of View", self.fov_rows())),
+                5 => menu.push(Page::new(
                     PAGE_FOOT,
                     "On-Foot Eye Offsets",
                     self.foot_rows(),
                 )),
-                5 => menu.push(Page::new(
+                6 => menu.push(Page::new(
                     PAGE_VEH,
                     "Vehicle Eye Offsets",
                     self.veh_rows(),
                 )),
-                6 => menu.push(Page::new(PAGE_CLIP, "Near Clip Plane", self.clip_rows())),
-                7 => {
+                7 => menu.push(Page::new(PAGE_CLIP, "Near Clip Plane", self.clip_rows())),
+                8 => {
                     let cfg = self.state.borrow().config;
                     cfg.save_to_settings(g)?;
                     let _ = g.notify("First Person Camera: settings saved");
                 }
-                8 => {
+                9 => {
                     {
                         let mut st = self.state.borrow_mut();
                         st.config = Config::default();
@@ -1021,6 +1083,7 @@ mod tests {
     fn default_config_enables_native_view4_and_dynamic_preset() {
         let cfg = Config::default();
         assert!(cfg.native_view4);
+        assert!(!cfg.yield_to_bbc_mods);
         assert_eq!(cfg.fov, 0.0);
         assert_eq!(cfg.head_foot_up, DEFAULT_HEAD_FOOT_UP);
         assert_eq!(cfg.head_foot_forward, DEFAULT_HEAD_FOOT_FORWARD);
@@ -1038,10 +1101,12 @@ mod tests {
     fn config_lookup_applies_view4_and_preset_overrides() {
         let subtle = Config::from_lookup(|k| match k {
             "native_view4" => Some("false"),
+            "yield_to_bbc_mods" => Some("true"),
             "driving_preset" => Some("subtle"),
             _ => None,
         });
         assert!(!subtle.native_view4);
+        assert!(subtle.yield_to_bbc_mods);
         assert_eq!(subtle.driving, DrivingPreset::Subtle.defaults());
 
         let custom = Config::from_lookup(|k| match k {
@@ -1065,6 +1130,7 @@ mod tests {
     fn config_clamps_extreme_and_nan_values() {
         let cfg = Config {
             native_view4: true,
+            yield_to_bbc_mods: false,
             fov: f32::NAN,
             head_foot_up: 99.0,
             head_foot_forward: -5.0,

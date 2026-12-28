@@ -15,12 +15,14 @@
 //!    to the end of the HUD selector list so First Person always displays as **View 4**.
 //!
 //! Safety & interoperability:
-//! - Automatically detects an active `bbc_mods.dll` First Person hook and **yields cleanly**
-//!   with zero patched bytes and zero conflict.
-//! - Safely chains onto any other pre-existing `E8`/`E9`/`FF 25` hook (`detour_or_chain_rva` /
-//!   `call_site_or_chain_rva`), including VODKA v0.7.0+'s `first_person_fov` call-site hook.
+//! - Safely chains onto any pre-existing `E8`/`E9`/`FF 25` hook (`prepare_detour_or_chain_rva` /
+//!   `prepare_call_site_or_chain_rva`), including VODKA v0.7.0+'s `first_person_fov` call-site hook
+//!   and `bbc_mods.dll`'s pass-through First Person hooks when BBC First Person is turned OFF in
+//!   Pause Menu > Mod Settings > First Person.
+//! - Optional `yield_to_bbc_mods` setting (default `false`) allows players who prefer BBC's own
+//!   First Person to yield cleanly with zero patched bytes.
 //! - Uses single 8-byte aligned atomic stores (`AtomicU64`) on all four 16-byte-aligned sites
-//!   so live threads never observe a torn instruction, and cleanly restores stock bytes on
+//!   so live threads never observe a torn instruction, and cleanly restores previous bytes on
 //!   `on_unload` / hot reload when no subsequent mod chained on top.
 
 use alloc::string::String;
@@ -137,6 +139,9 @@ const SKEL_HEAD: u32 = 0x34C5_3E77;
 #[derive(Clone, Copy, Debug)]
 pub struct NativeCameraConfig {
     pub native_view4: bool,
+    /// When `true` and `bbc_mods.dll` has placed its First Person hooks, yield cleanly instead of
+    /// chaining. Defaults to `false` so chaining works seamlessly when BBC First Person is OFF.
+    pub yield_to_bbc_mods: bool,
     pub fov: f32,
     pub foot_up: f32,
     pub foot_forward: f32,
@@ -149,6 +154,7 @@ impl Default for NativeCameraConfig {
     fn default() -> Self {
         Self {
             native_view4: true,
+            yield_to_bbc_mods: false,
             fov: 0.0,
             foot_up: 0.06,
             foot_forward: 0.11,
@@ -156,6 +162,29 @@ impl Default for NativeCameraConfig {
             veh_forward: 0.11,
             near_clip: 0.06,
         }
+    }
+}
+
+/// Decision for how to handle detected `bbc_mods.dll` First Person hooks at install time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BbcHookAction {
+    /// No `bbc_mods.dll` First Person hooks detected — install normally.
+    Install,
+    /// `bbc_mods.dll` hooks detected and `yield_to_bbc_mods == false` — chain cleanly on top.
+    Chain(&'static str),
+    /// `bbc_mods.dll` hooks detected and `yield_to_bbc_mods == true` — yield cleanly.
+    Yield(&'static str),
+}
+
+/// Pure, host-testable policy for handling `bbc_mods.dll` First Person hooks.
+pub fn decide_bbc_hook_action(
+    bbc_hook_reason: Option<&'static str>,
+    yield_to_bbc_mods: bool,
+) -> BbcHookAction {
+    match bbc_hook_reason {
+        None => BbcHookAction::Install,
+        Some(reason) if yield_to_bbc_mods => BbcHookAction::Yield(reason),
+        Some(reason) => BbcHookAction::Chain(reason),
     }
 }
 
@@ -185,6 +214,7 @@ static FP_ON: AtomicBool = AtomicBool::new(false);
 static IN_VEHICLE: AtomicBool = AtomicBool::new(false);
 static APPLIED_FOV_BITS: AtomicU32 = AtomicU32::new(0);
 static YIELDED_TO_BBC: AtomicBool = AtomicBool::new(false);
+static BBC_HOOKS_DETECTED: AtomicBool = AtomicBool::new(false);
 static INSTALLED_HOOKS: AtomicU32 = AtomicU32::new(0);
 static CHAINED_ANY: AtomicBool = AtomicBool::new(false);
 /// 0 = none, 1 = manual ON, 2 = manual OFF, 3 = disable native_view4 (leave View 4 if active).
@@ -200,6 +230,7 @@ static KEPT_LOGS: AtomicU32 = AtomicU32::new(0);
 
 static CONFIG: Mutex<NativeCameraConfig> = Mutex::new(NativeCameraConfig {
     native_view4: true,
+    yield_to_bbc_mods: false,
     fov: 0.0,
     foot_up: 0.06,
     foot_forward: 0.11,
@@ -242,6 +273,17 @@ pub fn is_installed() -> bool {
 
 pub fn is_yielded_to_bbc() -> bool {
     YIELDED_TO_BBC.load(Ordering::Acquire)
+}
+
+pub fn is_bbc_hooks_detected() -> bool {
+    BBC_HOOKS_DETECTED.load(Ordering::Acquire)
+}
+
+/// Cleanly yields to `bbc_mods.dll` at runtime (reverts our chained hooks while leaving
+/// `bbc_mods.dll`'s hooks intact).
+pub fn yield_to_bbc() {
+    uninstall();
+    YIELDED_TO_BBC.store(true, Ordering::Release);
 }
 
 pub fn is_chained() -> bool {
@@ -1267,7 +1309,7 @@ mod imp {
         r
     }
 
-    /// Verifies GTA VI 1.0.2.1 signatures, checks for an active `bbc_mods.dll` First Person hook,
+    /// Verifies GTA VI 1.0.2.1 signatures, checks for `bbc_mods.dll` First Person hooks,
     /// and installs (or safely chains) all 4 native Camera View 4 hooks.
     pub fn install(cfg: NativeCameraConfig) -> Result<InstallOutcome, String> {
         update_config(cfg);
@@ -1283,14 +1325,30 @@ mod imp {
             return Ok(InstallOutcome::Unavailable);
         }
 
-        // 1. Auto-yield cleanly if `bbc_mods.dll`'s First Person hook is already active!
-        if let Some(reason) = unsafe { detect_bbc_fp_active(base, image_size) } {
-            YIELDED_TO_BBC.store(true, Ordering::Release);
-            ACTIVE.store(false, Ordering::Release);
-            viper::log!(
-                "First Person Camera: detected active bbc_mods.dll First Person hook ({reason}) — yielding cleanly"
-            );
-            return Ok(InstallOutcome::YieldedToBbc);
+        // 1. Check whether `bbc_mods.dll` has placed its First Person hooks.
+        //    `bbc_mods.dll` always places all 4 hooks at startup even when its First Person
+        //    setting is OFF (pass-through). Chain cleanly by default; only yield if explicitly
+        //    requested via `yield_to_bbc_mods = true`.
+        let bbc_reason = unsafe { detect_bbc_fp_active(base, image_size) };
+        BBC_HOOKS_DETECTED.store(bbc_reason.is_some(), Ordering::Release);
+        match decide_bbc_hook_action(bbc_reason, cfg.yield_to_bbc_mods) {
+            BbcHookAction::Yield(reason) => {
+                YIELDED_TO_BBC.store(true, Ordering::Release);
+                ACTIVE.store(false, Ordering::Release);
+                viper::log!(
+                    "First Person Camera: bbc_mods.dll First Person hooks detected ({reason}) and yield_to_bbc_mods=true — yielding cleanly"
+                );
+                return Ok(InstallOutcome::YieldedToBbc);
+            }
+            BbcHookAction::Chain(reason) => {
+                YIELDED_TO_BBC.store(false, Ordering::Release);
+                viper::log!(
+                    "First Person Camera: bbc_mods.dll First Person hooks detected ({reason}) — chaining cleanly (keep BBC Mod Settings > First Person OFF, or set yield_to_bbc_mods=true to yield)"
+                );
+            }
+            BbcHookAction::Install => {
+                YIELDED_TO_BBC.store(false, Ordering::Release);
+            }
         }
 
         // 2. Verify all non-hooked supporting game functions and globals before touching memory.
@@ -1566,5 +1624,21 @@ mod tests {
         assert_eq!(CALL_RVA & 7, 0);
         assert_eq!(SLOT_GATE_RVA & 7, 0);
         assert_eq!(LIST_RVA & 7, 0);
+    }
+
+    #[test]
+    fn bbc_hook_policy_chains_by_default_and_yields_when_requested() {
+        let reason = "SLOT_GATE_RVA already hooked while bbc_mods.dll is loaded";
+        assert_eq!(decide_bbc_hook_action(None, false), BbcHookAction::Install);
+        assert_eq!(decide_bbc_hook_action(None, true), BbcHookAction::Install);
+        assert_eq!(
+            decide_bbc_hook_action(Some(reason), false),
+            BbcHookAction::Chain(reason)
+        );
+        assert_eq!(
+            decide_bbc_hook_action(Some(reason), true),
+            BbcHookAction::Yield(reason)
+        );
+        assert!(!NativeCameraConfig::default().yield_to_bbc_mods);
     }
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.1-beta.1
+
+- **Clean Chaining with `bbc_mods.dll` (Fixes View 4 Not Working When BBC First Person Is OFF)**: `bbc_mods.dll` always places its 4 First Person hooks at startup even when its own First Person module is toggled OFF in Pause Menu → Mod Settings → First Person. Previously, `First Person Camera` unconditionally auto-yielded whenever it saw `bbc_mods.dll` hooked `SLOT_GATE_RVA`. It now **chains cleanly** onto `bbc_mods.dll`'s existing `E9`/`E8` hooks by default so Camera View 4 and Dynamic Driving Camera work seamlessly when BBC First Person is turned OFF, with zero conflict and clean hot-reload restore.
+- **New `yield_to_bbc_mods` Option (Default `false`)**: Added an explicit `Yield to BBC Mods` toggle in the in-game menu, `settings.toml` / `[mod]` config, and Launcher UI (`viper_first_person_camera.ui.html`) for players who prefer to keep BBC's First Person enabled and have this mod yield cleanly.
+
 ## v0.2.0
 
 - **Native Camera View 4 Integration (Default ON)**: First Person is now built directly into GTA VI's own regular camera selector as **View 4** (`View 1 -> View 2 -> View 3 -> View 4 (First Person) -> View 1`) both on foot and in vehicles — cycle seamlessly using the game's normal camera change control (**Hold D-Pad Down + X** on controller, **Hold Z** or **Down Arrow + Space** on keyboard) with **zero extra hotkey mapping required**.
