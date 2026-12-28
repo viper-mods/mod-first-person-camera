@@ -362,6 +362,54 @@ pub fn encode_abs_jmp_relay(target: usize) -> [u8; ABS_JMP_LEN] {
     out
 }
 
+/// Result of checking a supporting GTA VI 1.0.2.1 function entry point before hooking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SigMatch {
+    /// Exact stock GTA VI 1.0.2.1 prologue bytes.
+    Stock,
+    /// Function entry already detoured by another mod (e.g. `intimacy` / `vi_body` on `PropagateFrame`).
+    Detoured { kind: &'static str, target: usize },
+    /// Neither stock bytes nor a recognized detour opcode.
+    Mismatch,
+}
+
+/// Classifies a function entry's live bytes at `site_addr` against its expected `stock` prologue.
+/// Recognizes standard x86-64 detours (`E9 rel32`, `FF 25 00 00 00 00 <u64>`, `48 B8 <u64> FF E0`)
+/// and decodes their target address so callers can validate it is committed executable memory.
+pub fn classify_function_prologue(site_addr: usize, live: &[u8], stock: &[u8]) -> SigMatch {
+    if live.len() >= stock.len() && &live[..stock.len()] == stock {
+        return SigMatch::Stock;
+    }
+    if live.len() >= 5 && live[0] == 0xE9 {
+        let rel = i32::from_le_bytes([live[1], live[2], live[3], live[4]]);
+        let target = site_addr.wrapping_add(5).wrapping_add_signed(rel as isize);
+        return SigMatch::Detoured {
+            kind: "E9 rel32",
+            target,
+        };
+    }
+    if live.len() >= ABS_JMP_LEN && live[..6] == ABS_JMP_PREFIX {
+        let target = u64::from_le_bytes([
+            live[6], live[7], live[8], live[9], live[10], live[11], live[12], live[13],
+        ]) as usize;
+        return SigMatch::Detoured {
+            kind: "FF 25 abs jmp",
+            target,
+        };
+    }
+    if live.len() >= 12 && live[0] == 0x48 && live[1] == 0xB8 && live[10] == 0xFF && live[11] == 0xE0
+    {
+        let target = u64::from_le_bytes([
+            live[2], live[3], live[4], live[5], live[6], live[7], live[8], live[9],
+        ]) as usize;
+        return SigMatch::Detoured {
+            kind: "mov rax; jmp rax",
+            target,
+        };
+    }
+    SigMatch::Mismatch
+}
+
 /// Builds a position-independent 136-byte x86-64 pre-call thunk:
 /// - Saves `RFLAGS`, all Win64 volatile GPRs (`rax, rcx, rdx, r8..r11`), and `xmm0..xmm5`.
 /// - Calls `before(rcx)` on a 16-byte-aligned stack with 32-byte Win64 shadow space.
@@ -1351,12 +1399,30 @@ mod imp {
             }
         }
 
-        // 2. Verify all non-hooked supporting game functions and globals before touching memory.
-        let checks: [(&str, usize, &[u8]); 9] = [
-            ("TryGetViewModeController", TRY_CTL_RVA, &TRY_CTL_BYTES),
+        // 2. Verify GTA VI 1.0.2.1 build signatures before touching memory.
+        //    Mid-function sites are never detoured and must match exact stock bytes.
+        let strict_mid_checks: [(&str, usize, &[u8]); 3] = [
             ("camera press stamp", PRESS_STORE_RVA, &PRESS_STORE_BYTES),
             ("view cycle", CYCLE_RVA, &CYCLE_BYTES),
             ("lea PropagateFrame", CALL_RVA - 8, &CALL_LEA_BYTES),
+        ];
+        for (name, rva, want) in strict_mid_checks {
+            if rva + want.len() > image_size {
+                return Err(format!("{name} RVA {rva:#x} outside image"));
+            }
+            let got = unsafe { core::slice::from_raw_parts((base + rva) as *const u8, want.len()) };
+            if got != want {
+                return Err(format!(
+                    "{name} signature mismatch at {rva:#x} (unsupported GTA VI build?)"
+                ));
+            }
+        }
+
+        //    Supporting function entry points may already be detoured by other mods
+        //    (e.g. `bbc_mods.dll` / `vi_body.dll` detouring `PropagateFrame` at 0x00F5_1CB0).
+        //    Accept either exact stock bytes or a valid executable detour.
+        let entry_checks: [(&str, usize, &[u8]); 6] = [
+            ("TryGetViewModeController", TRY_CTL_RVA, &TRY_CTL_BYTES),
             ("PropagateFrame", PROPAGATE_RVA, &PROPAGATE_BYTES),
             ("GetEntityBoneWorldPos", BONE_POS_RVA, &BONE_POS_BYTES),
             ("GetVehiclePedIsIn", PED_VEHICLE_RVA, &PED_VEHICLE_BYTES),
@@ -1367,15 +1433,31 @@ mod imp {
                 &GAMEPLAY_DIRECTOR_GETTER_BYTES,
             ),
         ];
-        for (name, rva, want) in checks {
-            if rva + want.len() > image_size {
+        for (name, rva, want) in entry_checks {
+            let probe_len = want.len().max(ABS_JMP_LEN);
+            if rva + probe_len > image_size {
                 return Err(format!("{name} RVA {rva:#x} outside image"));
             }
-            let got = unsafe { core::slice::from_raw_parts((base + rva) as *const u8, want.len()) };
-            if got != want {
-                return Err(format!(
-                    "{name} signature mismatch at {rva:#x} (unsupported GTA VI build?)"
-                ));
+            let site = base + rva;
+            let got = unsafe { core::slice::from_raw_parts(site as *const u8, probe_len) };
+            match classify_function_prologue(site, got, want) {
+                SigMatch::Stock => {}
+                SigMatch::Detoured { kind, target } => {
+                    if !is_committed_exec(target, 1) {
+                        return Err(format!(
+                            "{name} at {rva:#x} detoured ({kind}) to non-executable {target:#x}"
+                        ));
+                    }
+                    viper::log!(
+                        "First Person Camera: {name} at {rva:#x} already detoured ({kind} -> {target:#x}) — accepting"
+                    );
+                }
+                SigMatch::Mismatch => {
+                    return Err(format!(
+                        "{name} signature mismatch at {rva:#x} (got {:02x?}; unsupported GTA VI build?)",
+                        &got[..8]
+                    ));
+                }
             }
         }
         let player_global = base + PLAYER_PED_FN_RVA + 11 + 0x0A6A_6AFD;
@@ -1640,5 +1722,64 @@ mod tests {
             BbcHookAction::Yield(reason)
         );
         assert!(!NativeCameraConfig::default().yield_to_bbc_mods);
+    }
+
+    #[test]
+    fn classify_prologue_accepts_stock_and_bbc_or_vibody_detours() {
+        let site = 0x7FFC_762E_1CB0usize; // base 0x7FFC_7539_0000 + PROPAGATE_RVA
+
+        // 1. Exact stock PropagateFrame bytes.
+        let mut stock_buf = [0x90u8; 16];
+        stock_buf[..PROPAGATE_BYTES.len()].copy_from_slice(&PROPAGATE_BYTES);
+        assert_eq!(
+            classify_function_prologue(site, &stock_buf, &PROPAGATE_BYTES),
+            SigMatch::Stock
+        );
+
+        // 2. `bbc_mods.dll` / `vi_body.dll` 5-byte E9 rel32 detour + 4 NOPs (exact displaced len = 9).
+        let relay = 0x7FFC_752A_0040usize;
+        let e9 = encode_rel32_branch(0xE9, site, relay).unwrap();
+        let mut detoured_e9 = [0x90u8; 16];
+        detoured_e9[..5].copy_from_slice(&e9);
+        assert_eq!(
+            classify_function_prologue(site, &detoured_e9, &PROPAGATE_BYTES),
+            SigMatch::Detoured {
+                kind: "E9 rel32",
+                target: relay
+            }
+        );
+
+        // 3. 14-byte FF 25 absolute indirect jump detour.
+        let abs_target = 0x0000_7FFD_1234_5678usize;
+        let detoured_ff25 = encode_abs_jmp_relay(abs_target);
+        assert_eq!(
+            classify_function_prologue(site, &detoured_ff25, &PROPAGATE_BYTES),
+            SigMatch::Detoured {
+                kind: "FF 25 abs jmp",
+                target: abs_target
+            }
+        );
+
+        // 4. 12-byte `mov rax, target; jmp rax` detour.
+        let mut detoured_rax = [0u8; 14];
+        detoured_rax[0] = 0x48;
+        detoured_rax[1] = 0xB8;
+        detoured_rax[2..10].copy_from_slice(&(abs_target as u64).to_le_bytes());
+        detoured_rax[10] = 0xFF;
+        detoured_rax[11] = 0xE0;
+        assert_eq!(
+            classify_function_prologue(site, &detoured_rax, &PROPAGATE_BYTES),
+            SigMatch::Detoured {
+                kind: "mov rax; jmp rax",
+                target: abs_target
+            }
+        );
+
+        // 5. Unrecognized / wrong build bytes must still reject as Mismatch.
+        let bogus = [0xCCu8; 16];
+        assert_eq!(
+            classify_function_prologue(site, &bogus, &PROPAGATE_BYTES),
+            SigMatch::Mismatch
+        );
     }
 }

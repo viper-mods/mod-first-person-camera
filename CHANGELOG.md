@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.1-beta.2
+
+- **Accept Detoured `PropagateFrame` & Supporting Entry Points**: `bbc_mods.dll` (`intimacy` / VISF) and `vi_body.dll` place `E9 rel32` detours on `PropagateFrame` (`0x00F5_1CB0`) before VIper mods start. `install()` now accepts valid executable detours (`E9 rel32`, `FF 25`, or `mov rax; jmp rax`) on verified supporting function entry points (while keeping strict byte-for-byte build verification on mid-function signatures and globals), fixing `"native hooks unavailable on this build"` when running alongside BBC Mods / VISF / VI Body Studio.
+
 ## v0.2.1-beta.1
 
 - **Clean Chaining with `bbc_mods.dll` (Fixes View 4 Not Working When BBC First Person Is OFF)**: `bbc_mods.dll` always places its 4 First Person hooks at startup even when its own First Person module is toggled OFF in Pause Menu → Mod Settings → First Person. Previously, `First Person Camera` unconditionally auto-yielded whenever it saw `bbc_mods.dll` hooked `SLOT_GATE_RVA`. It now **chains cleanly** onto `bbc_mods.dll`'s existing `E9`/`E8` hooks by default so Camera View 4 and Dynamic Driving Camera work seamlessly when BBC First Person is turned OFF, with zero conflict and clean hot-reload restore.
