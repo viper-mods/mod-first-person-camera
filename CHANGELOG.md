@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.2.2-beta.1
+## v0.2.2
 
 - **Native GTA VI First-Person Mode (Default ON, Toggleable)**: Added true GTA VI Native First-Person mode (`camViewModeDirector` mode 2 / `+0xD4`) integrated directly into Camera View 4 (`View 1 -> View 2 -> View 3 -> View 4 (Native FP) -> View 1`) with automatic `skel_head` fallback in contexts where GTA VI doesn't place its native FP camera at the head. Preserves GTA VI's native weapon viewmodels, hands, vehicle cockpits, ADS aiming, and zero head-clipping! Switchable live between **Native GTA VI FP Mode** and **Head Bone** mode in the in-game menu, `settings.toml` (`native_game_fp`), or Launcher UI.
 - **Fixed Fisheye FOV Distortion**: GTA VI's `camFrame.m_Fov` (`+0x50`) is **vertical** FOV (stock `~45°–55°` vertical = `~73°–85°` horizontal on 16:9). Previously, setting `80°–105°` wrote vertical FOV directly (producing `112°–133°` extreme fisheye warp). Custom FOV (`65°–110°`) and Dynamic Driving speed FOV are now converted cleanly from 16:9 horizontal FOV to RAGE vertical FOV (e.g. `90°` HFOV → `58.7°` VFOV, zero fisheye), and `finalRenderedCamFrame.m_Fov` (`0x0A02_CF90`) is kept in sync.
