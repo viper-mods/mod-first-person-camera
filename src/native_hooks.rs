@@ -33,8 +33,8 @@ use crate::dynamics::DrivingOutput;
 use crate::view4::View4StateMachine;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 use crate::view4::{
-    SelectorAction, SelectorSnapshot, apply_driving_basis, compute_eye_position,
-    compute_target_fov, decode_sector_pos, dist2, encode_moved_pos, finite3,
+    MODE_FIRST, MODE_THIRD, SelectorAction, SelectorSnapshot, apply_driving_basis,
+    compute_eye_position, compute_target_fov, decode_sector_pos, dist2, encode_moved_pos, finite3,
     reorder_selector_list,
 };
 use viper::host::Mutex;
@@ -113,10 +113,16 @@ const LIST_MOVED: usize = 5;
 const CTL_LIST_COUNT: usize = 0x84;
 const CTL_LIST: usize = 0x88;
 const CTL_MODE: usize = 0x98;
+const CTL_PREV_MODE: usize = 0x9C;
+const CTL_TARGET_MODE: usize = 0xA0;
 const CTL_VIEW: usize = 0xAC;
+const CTL_FP_TOGGLE: usize = 0xD4;
 const CTL_SLOT4: usize = 0xD9;
 const CTL_LIST_SELECTED: usize = 0xF0;
 const CTL_PRESS_TIME: usize = 0xF4;
+
+/// `finalRenderedCamFrame.m_Fov` (`0x0A02_CF40 + 0x50`), read by `GET_FINAL_RENDERED_CAM_FOV`.
+const FINAL_RENDERED_CAM_FOV_RVA: usize = 0x0A02_CF90;
 
 // Ped, director, camera, and `camFrame` offsets.
 const PED_ID: usize = 0x9C;
@@ -139,9 +145,14 @@ const SKEL_HEAD: u32 = 0x34C5_3E77;
 #[derive(Clone, Copy, Debug)]
 pub struct NativeCameraConfig {
     pub native_view4: bool,
+    /// When `true` (default), switches GTA VI into its own Native First-Person mode (`mode = 2`
+    /// / `camViewModeDirector + 0xD4 = 1`) for distortion-free native hands/cockpit/ADS, with
+    /// automatic `skel_head` fallback if a context does not place the native FP camera at the head.
+    pub native_game_fp: bool,
     /// When `true` and `bbc_mods.dll` has placed its First Person hooks, yield cleanly instead of
     /// chaining. Defaults to `false` so chaining works seamlessly when BBC First Person is OFF.
     pub yield_to_bbc_mods: bool,
+    /// User-facing 16:9 horizontal FOV in degrees (`0.0` = Game Default, or `65.0..=110.0`).
     pub fov: f32,
     pub foot_up: f32,
     pub foot_forward: f32,
@@ -154,6 +165,7 @@ impl Default for NativeCameraConfig {
     fn default() -> Self {
         Self {
             native_view4: true,
+            native_game_fp: true,
             yield_to_bbc_mods: false,
             fov: 0.0,
             foot_up: 0.06,
@@ -210,6 +222,8 @@ pub enum InstallOutcome {
 static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static NATIVE_VIEW4_ENABLED: AtomicBool = AtomicBool::new(true);
+static NATIVE_GAME_FP_ENABLED: AtomicBool = AtomicBool::new(true);
+static WE_SET_NATIVE_FP: AtomicBool = AtomicBool::new(false);
 static FP_ON: AtomicBool = AtomicBool::new(false);
 static IN_VEHICLE: AtomicBool = AtomicBool::new(false);
 static APPLIED_FOV_BITS: AtomicU32 = AtomicU32::new(0);
@@ -217,7 +231,7 @@ static YIELDED_TO_BBC: AtomicBool = AtomicBool::new(false);
 static BBC_HOOKS_DETECTED: AtomicBool = AtomicBool::new(false);
 static INSTALLED_HOOKS: AtomicU32 = AtomicU32::new(0);
 static CHAINED_ANY: AtomicBool = AtomicBool::new(false);
-/// 0 = none, 1 = manual ON, 2 = manual OFF, 3 = disable native_view4 (leave View 4 if active).
+/// 0 = none, 1 = manual ON, 2 = manual OFF, 3 = disable native_view4, 4 = sync native_game_fp mode.
 static PENDING_TOGGLE: AtomicU8 = AtomicU8::new(0);
 
 static UPDATE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -230,6 +244,7 @@ static KEPT_LOGS: AtomicU32 = AtomicU32::new(0);
 
 static CONFIG: Mutex<NativeCameraConfig> = Mutex::new(NativeCameraConfig {
     native_view4: true,
+    native_game_fp: true,
     yield_to_bbc_mods: false,
     fov: 0.0,
     foot_up: 0.06,
@@ -309,9 +324,12 @@ pub fn applied_fov() -> f32 {
 /// Publishes updated configuration to the native camera hooks.
 pub fn update_config(cfg: NativeCameraConfig) {
     let prev_v4 = NATIVE_VIEW4_ENABLED.swap(cfg.native_view4, Ordering::AcqRel);
+    let prev_native_fp = NATIVE_GAME_FP_ENABLED.swap(cfg.native_game_fp, Ordering::AcqRel);
     *CONFIG.lock() = cfg;
     if prev_v4 && !cfg.native_view4 {
         PENDING_TOGGLE.store(3, Ordering::Release);
+    } else if prev_native_fp != cfg.native_game_fp && FP_ON.load(Ordering::Acquire) {
+        PENDING_TOGGLE.store(4, Ordering::Release);
     }
 }
 
@@ -1040,6 +1058,30 @@ mod imp {
         }
     }
 
+    #[inline]
+    unsafe fn write_native_fp_mode(ctl: usize, enable: bool) {
+        if ctl == 0 {
+            return;
+        }
+        if enable {
+            ((ctl + CTL_FP_TOGGLE) as *mut u8).write_volatile(1);
+            let cur = ((ctl + CTL_MODE) as *const u32).read_volatile();
+            if cur != MODE_FIRST {
+                ((ctl + CTL_PREV_MODE) as *mut u32).write_volatile(cur);
+                ((ctl + CTL_TARGET_MODE) as *mut u32).write_volatile(MODE_FIRST);
+                ((ctl + CTL_MODE) as *mut u32).write_volatile(MODE_FIRST);
+            }
+            WE_SET_NATIVE_FP.store(true, Ordering::Release);
+        } else if WE_SET_NATIVE_FP.swap(false, Ordering::AcqRel)
+            || ((ctl + CTL_MODE) as *const u32).read_volatile() == MODE_FIRST
+        {
+            ((ctl + CTL_FP_TOGGLE) as *mut u8).write_volatile(0);
+            ((ctl + CTL_TARGET_MODE) as *mut u32).write_volatile(MODE_THIRD);
+            ((ctl + CTL_MODE) as *mut u32).write_volatile(MODE_THIRD);
+            ((ctl + CTL_PREV_MODE) as *mut u32).write_volatile(MODE_FIRST);
+        }
+    }
+
     unsafe fn restore_saved_frames() {
         let Some(s) = SAVED.lock().take() else {
             return;
@@ -1062,7 +1104,7 @@ mod imp {
     unsafe fn handle_pending_toggle(
         base: usize,
         pending: u8,
-        native_view4: bool,
+        cfg: &NativeCameraConfig,
         now_ms: u64,
     ) {
         let ctl = try_get_ctl(base);
@@ -1070,29 +1112,47 @@ mod imp {
             1 => {
                 VIEW4_SM.lock().set_manual_toggle(true, now_ms);
                 FP_ON.store(true, Ordering::Release);
-                if native_view4 {
+                if cfg.native_view4 {
                     write_selector_slot4(ctl, true);
+                }
+                if cfg.native_game_fp {
+                    write_native_fp_mode(ctl, true);
                 }
             }
             2 => {
                 VIEW4_SM.lock().set_manual_toggle(false, now_ms);
                 FP_ON.store(false, Ordering::Release);
-                if native_view4 {
+                if WE_SET_NATIVE_FP.load(Ordering::Acquire) {
+                    write_native_fp_mode(ctl, false);
+                }
+                if cfg.native_view4 {
                     write_selector_slot4(ctl, false);
                 }
             }
             3 => {
                 let reset_sel = VIEW4_SM.lock().disable_native_view4();
                 FP_ON.store(false, Ordering::Release);
+                if WE_SET_NATIVE_FP.load(Ordering::Acquire) {
+                    write_native_fp_mode(ctl, false);
+                }
                 if reset_sel {
                     write_selector_slot4(ctl, false);
+                }
+            }
+            4 => {
+                // Live switch between Native GTA VI FP mode and Head-Bone mode while FP is ON.
+                if FP_ON.load(Ordering::Acquire) {
+                    write_native_fp_mode(ctl, cfg.native_game_fp);
+                    if !cfg.native_game_fp && cfg.native_view4 {
+                        write_selector_slot4(ctl, true);
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    unsafe fn camera_selector_step(base: usize, native_view4: bool, now_ms: u64) {
+    unsafe fn camera_selector_step(base: usize, cfg: &NativeCameraConfig, now_ms: u64) {
         let ctl = try_get_ctl(base);
         if ctl == 0 {
             VIEW4_SM.lock().reset_seen();
@@ -1107,21 +1167,36 @@ mod imp {
         };
         let (action, now_on) = {
             let mut sm = VIEW4_SM.lock();
-            let a = sm.step_selector(snap, native_view4);
+            let a = sm.step_selector(snap, cfg.native_view4, cfg.native_game_fp);
             (a, sm.is_on())
         };
         FP_ON.store(now_on, Ordering::Release);
 
         match action {
             SelectorAction::EnteredView4 { from_view } => {
+                if cfg.native_game_fp {
+                    write_native_fp_mode(ctl, true);
+                }
                 viper::log!(
-                    "camera selector: View 4 = FIRST PERSON (from View {})",
-                    from_view + 1
+                    "camera selector: View 4 = FIRST PERSON (from View {}, native_game_fp={})",
+                    from_view + 1,
+                    cfg.native_game_fp
                 );
             }
             SelectorAction::LeaveToView1 => {
+                if cfg.native_game_fp || WE_SET_NATIVE_FP.load(Ordering::Acquire) {
+                    write_native_fp_mode(ctl, false);
+                }
                 write_selector_slot4(ctl, false);
                 viper::log!("camera selector: FIRST PERSON -> View 1");
+            }
+            SelectorAction::ReassertNativeFp => {
+                write_native_fp_mode(ctl, true);
+                if KEPT_LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
+                    viper::log!(
+                        "game dropped Native FP without camera press: re-asserted Native FP (mode=2)"
+                    );
+                }
             }
             SelectorAction::KeepSlot4 { reselect } => {
                 write_selector_slot4(ctl, true);
@@ -1208,58 +1283,94 @@ mod imp {
 
         // Apply Dynamic Driving Camera angular feel directly to the rendered frame basis.
         let (nr, nf, nu) = apply_driving_basis(r, f, u, active_dyn);
-        let Some(eye) = compute_eye_position(head, nr, nf, nu, fwd_m, up_m, active_dyn.local_offset_delta) else {
-            return;
-        };
 
-        // Write rendered frame: basis, eye position, near clip, and effective FOV.
-        if in_vehicle && drv.active {
-            wr4(frame + F_RIGHT, nr);
-            wr4(frame + F_FORWARD, nf);
-            wr4(frame + F_UP, nu);
+        // When Native GTA VI First-Person mode is ON and the game's own native first-person
+        // camera is already positioned at the player's eyes, preserve GTA VI's native eye
+        // placement, near clip, hands/weapons, cockpit, and aim-reader frames completely!
+        let native_fp_drawing = cfg.native_game_fp && dist2(head, shown) < 0.45 * 0.45;
+
+        if native_fp_drawing {
+            if in_vehicle && drv.active {
+                wr4(frame + F_RIGHT, nr);
+                wr4(frame + F_FORWARD, nf);
+                wr4(frame + F_UP, nu);
+                if let Some(shifted) = compute_eye_position(
+                    shown,
+                    nr,
+                    nf,
+                    nu,
+                    0.0,
+                    0.0,
+                    active_dyn.local_offset_delta,
+                ) {
+                    move_pos(frame + F_POS, shifted);
+                }
+            }
+        } else {
+            let Some(eye) = compute_eye_position(
+                head,
+                nr,
+                nf,
+                nu,
+                fwd_m,
+                up_m,
+                active_dyn.local_offset_delta,
+            ) else {
+                return;
+            };
+
+            if in_vehicle && drv.active {
+                wr4(frame + F_RIGHT, nr);
+                wr4(frame + F_FORWARD, nf);
+                wr4(frame + F_UP, nu);
+            }
+            move_pos(frame + F_POS, eye);
+            ((frame + F_NEAR) as *mut f32).write_volatile(cfg.near_clip);
+
+            // Move the two aim-reader frames (`director + 0x180`, `active_camera + 0x20`) to the
+            // eyes so weapon aiming/shooting originates from first person; `on_update` puts both
+            // back on the next `camManager::Update` entry before camera physics runs.
+            let camera = ((director + DIRECTOR_CAMERA) as *const usize).read_volatile();
+            let mut saved = SAVED.lock();
+            if saved.is_none() {
+                let director_pos = rd4(director + DIRECTOR_FRAME + F_POS);
+                let camera_pos = if camera != 0 {
+                    rd4(camera + CAMERA_FRAME + F_POS)
+                } else {
+                    [0.0; 4]
+                };
+                *saved = Some(SavedFrames {
+                    director,
+                    director_pos,
+                    camera,
+                    camera_pos,
+                });
+            }
+            move_pos(director + DIRECTOR_FRAME + F_POS, eye);
+            if camera != 0 {
+                move_pos(camera + CAMERA_FRAME + F_POS, eye);
+            }
+            drop(saved);
         }
-        move_pos(frame + F_POS, eye);
-        ((frame + F_NEAR) as *mut f32).write_volatile(cfg.near_clip);
 
+        // Apply distortion-free vertical FOV (converted from user-facing 16:9 horizontal FOV)
+        // and keep `finalRenderedCamFrame.m_Fov` in sync.
         let game_fov = ((frame + F_FOV) as *const f32).read_volatile();
         let effective_fov =
             match compute_target_fov(game_fov, cfg.fov, active_dyn.fov_delta_deg, drv.is_aiming) {
                 Some(target_fov) => {
                     ((frame + F_FOV) as *mut f32).write_volatile(target_fov);
+                    ((base + FINAL_RENDERED_CAM_FOV_RVA) as *mut f32).write_volatile(target_fov);
                     target_fov
                 }
                 None => game_fov,
             };
         APPLIED_FOV_BITS.store(effective_fov.to_bits(), Ordering::Relaxed);
 
-        // Move the two aim-reader frames (`director + 0x180`, `active_camera + 0x20`) to the eyes
-        // so weapon aiming/shooting originates from first person; `on_update` puts both back on
-        // the next `camManager::Update` entry before camera physics runs.
-        let camera = ((director + DIRECTOR_CAMERA) as *const usize).read_volatile();
-        let mut saved = SAVED.lock();
-        if saved.is_none() {
-            let director_pos = rd4(director + DIRECTOR_FRAME + F_POS);
-            let camera_pos = if camera != 0 {
-                rd4(camera + CAMERA_FRAME + F_POS)
-            } else {
-                [0.0; 4]
-            };
-            *saved = Some(SavedFrames {
-                director,
-                director_pos,
-                camera,
-                camera_pos,
-            });
-        }
-        move_pos(director + DIRECTOR_FRAME + F_POS, eye);
-        if camera != 0 {
-            move_pos(camera + CAMERA_FRAME + F_POS, eye);
-        }
-        drop(saved);
-
         if FRAMES_MOVED.fetch_add(1, Ordering::Relaxed) == 0 {
             viper::log!(
-                "native View 4 first frame active (in_vehicle={}, fov={:.1}°, near={:.2}m)",
+                "native View 4 first frame active (native_fp_drawing={}, in_vehicle={}, vfov={:.1}°, near={:.2}m)",
+                native_fp_drawing,
                 in_vehicle,
                 effective_fov,
                 cfg.near_clip
@@ -1289,9 +1400,9 @@ mod imp {
         let pending = PENDING_TOGGLE.swap(0, Ordering::AcqRel);
         let now_ms = viper_rt::sys::now_ms();
         if pending != 0 {
-            handle_pending_toggle(base, pending, cfg.native_view4, now_ms);
+            handle_pending_toggle(base, pending, &cfg, now_ms);
         }
-        camera_selector_step(base, cfg.native_view4, now_ms);
+        camera_selector_step(base, &cfg, now_ms);
         if FP_ON.load(Ordering::Relaxed) {
             apply_first_person(base, frame as usize, &cfg);
         }
@@ -1577,8 +1688,11 @@ mod imp {
         if was_active && base != 0 {
             unsafe {
                 restore_saved_frames();
+                let ctl = try_get_ctl(base);
+                if WE_SET_NATIVE_FP.load(Ordering::Acquire) {
+                    write_native_fp_mode(ctl, false);
+                }
                 if was_on {
-                    let ctl = try_get_ctl(base);
                     write_selector_slot4(ctl, false);
                 }
             }

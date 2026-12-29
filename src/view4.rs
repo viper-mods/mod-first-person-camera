@@ -12,7 +12,7 @@
 
 use crate::dynamics::DrivingOutput;
 use viper::{Rotation, Vec3};
-use viper_rt::math::{basis_of, rotation_of, wrap_angle};
+use viper_rt::math::{basis_of, forward, heading_of, rotation_of, wrap_angle};
 
 /// Entry hash for the 4th view slot in GTA VI's `camViewModeDirector` HUD selector list.
 pub const SLOT4_ENTRY: u32 = 0x869D_A2D7;
@@ -21,8 +21,11 @@ pub const SLOT4_ENTRY: u32 = 0x869D_A2D7;
 pub const MODE_THIRD: u32 = 0;
 #[cfg(test)]
 pub const MODE_CINEMATIC: u32 = 1;
-#[cfg(test)]
 pub const MODE_FIRST: u32 = 2;
+
+/// Standard 16:9 aspect ratio used to convert user-facing horizontal FOV (degrees) into
+/// RAGE's vertical `camFrame.m_Fov` (+0x50) so custom FOV sliders never cause fisheye distortion.
+pub const STANDARD_ASPECT_16_9: f32 = 16.0 / 9.0;
 
 /// GTA VI world-sector tile stride encoded in `camFrame.position.w` (two signed i16 sectors).
 pub const SECTOR_METRES: f32 = 32.0;
@@ -47,7 +50,8 @@ pub const SCOPE_FOV_PASSTHROUGH_BELOW: f32 = 30.0;
 pub const MAX_PITCH_RAD: f32 = 1.48; // ~85 degrees up/down
 pub const MAX_ROLL_RAD: f32 = 0.10; // ~5.7 degrees safety cap
 pub const MIN_EFFECTIVE_FOV: f32 = 30.0;
-pub const MAX_EFFECTIVE_FOV: f32 = 120.0;
+/// Maximum RAGE vertical FOV (85° vertical ≈ 117° horizontal on 16:9) to prevent fisheye warp.
+pub const MAX_EFFECTIVE_FOV: f32 = 85.0;
 
 /// One frame's readings from GTA VI's `camViewModeDirector`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +76,9 @@ pub enum SelectorAction {
     /// `reselect == true` when the game dropped slot 4 without a press (aiming/vehicle);
     /// `reselect == false` when a double-stamped press occurred inside the 500 ms settle window.
     KeepSlot4 { reselect: bool },
+    /// Re-assert GTA VI's native First-Person mode (`mode = 2`) after the game dropped it
+    /// without a camera-button press (e.g. vehicle entry/exit or respawn).
+    ReassertNativeFp,
     /// A camera press occurred while selector stayed on slot 4 or within settle window (no write).
     IgnoredPress,
 }
@@ -133,6 +140,7 @@ impl View4StateMachine {
         &mut self,
         snap: SelectorSnapshot,
         native_view4_enabled: bool,
+        native_game_fp: bool,
     ) -> SelectorAction {
         self.frame_no = self.frame_no.wrapping_add(1);
 
@@ -170,13 +178,18 @@ impl View4StateMachine {
         // 2. Camera button pressed while in First Person.
         if self.on && pressed {
             let settled = snap.now_ms.saturating_sub(self.entered_ms) >= VIEW4_SETTLE_MS;
-            if snap.slot4 || !settled {
-                if !snap.slot4 {
+            if !settled {
+                if !native_game_fp && !snap.slot4 {
                     return SelectorAction::KeepSlot4 { reselect: false };
                 }
                 return SelectorAction::IgnoredPress;
             }
-            // Genuine press to cycle View 4 -> View 1.
+            // In Head-Bone mode (mode 0), wait for the game's selector to move off slot 4.
+            // In Native GTA VI FP mode (mode 2), GTA VI does not run its own cycle step, so
+            // any settled camera press leaves First Person cleanly back to View 1.
+            if !native_game_fp && snap.slot4 {
+                return SelectorAction::IgnoredPress;
+            }
             self.on = false;
             self.entered_via_view4 = false;
             self.fallback = false;
@@ -184,15 +197,26 @@ impl View4StateMachine {
             return SelectorAction::LeaveToView1;
         }
 
-        // 3. Game dropped slot 4 without a camera press (aiming, shooting, entering/exiting
-        //    vehicles, per-situation camera restore): STAY in First Person and re-assert slot 4
-        //    at most twice a second.
-        if self.on && !snap.slot4 && !self.fallback {
-            if self.frame_no.wrapping_sub(self.last_reselect) >= RESELECT_INTERVAL_FRAMES {
-                self.last_reselect = self.frame_no;
-                return SelectorAction::KeepSlot4 { reselect: true };
+        // 3. Game dropped First Person / slot 4 without a camera press (aiming, shooting,
+        //    entering/exiting vehicles, per-situation camera restore): STAY in First Person.
+        if self.on {
+            if native_game_fp {
+                // Leave cinematic mode (1) alone; only re-assert when dropped back to third-person (0).
+                if snap.mode == MODE_THIRD
+                    && self.frame_no.wrapping_sub(self.last_reselect) >= RESELECT_INTERVAL_FRAMES
+                {
+                    self.last_reselect = self.frame_no;
+                    return SelectorAction::ReassertNativeFp;
+                }
+                return SelectorAction::None;
             }
-            return SelectorAction::None;
+            if !snap.slot4 && !self.fallback {
+                if self.frame_no.wrapping_sub(self.last_reselect) >= RESELECT_INTERVAL_FRAMES {
+                    self.last_reselect = self.frame_no;
+                    return SelectorAction::KeepSlot4 { reselect: true };
+                }
+                return SelectorAction::None;
+            }
         }
 
         if !self.on {
@@ -406,41 +430,59 @@ pub fn apply_driving_basis(
     )
 }
 
+/// Converts a user-facing 16:9 horizontal FOV (degrees, e.g. `90°`) into RAGE's vertical
+/// `camFrame.m_Fov` (degrees, e.g. `58.7°`), preventing fisheye distortion.
+pub fn hfov_to_vfov(hfov_deg: f32) -> f32 {
+    if !hfov_deg.is_finite() || hfov_deg <= 0.0 {
+        return 0.0;
+    }
+    let clamped = hfov_deg.clamp(40.0, 140.0);
+    let half_rad = (clamped * 0.5) * (core::f32::consts::PI / 180.0);
+    let sc = forward(half_rad); // (-sin, cos, 0)
+    let tan_h = (-sc.x) / sc.y;
+    let tan_v = tan_h / STANDARD_ASPECT_16_9;
+    let v_half_rad = heading_of(Vec3::new(-tan_v, 1.0, 0.0));
+    v_half_rad * (360.0 / core::f32::consts::PI)
+}
+
 /// Computes the vertical FOV (degrees) to write into `camFrame + F_FOV`, or `None` to leave the
 /// game's own FOV untouched.
 ///
+/// - `game_fov`: current RAGE vertical FOV read from `camFrame + 0x50`.
+/// - `custom_hfov`: user-configured 16:9 **horizontal** FOV (`0.0` = Game Default, or `65°..=110°`),
+///   automatically converted to RAGE vertical FOV via [`hfov_to_vfov`] so there is zero fisheye warp.
+/// - `driving_fov_delta`: Dynamic Driving Camera horizontal speed-FOV delta (scaled to vertical).
 /// - Sniper scopes / zoom (`game_fov < 30°`) always pass through untouched.
-/// - ADS aiming (`is_aiming == true`) preserves the game's zoomed FOV when narrower than custom FOV.
-/// - `custom_fov == 0.0` ("Game Default") preserves GTA VI's native FOV while still applying
-///   Dynamic Driving Camera speed/acceleration FOV deltas in vehicles.
+/// - ADS aiming (`is_aiming == true`) preserves the game's zoomed FOV when narrower than target FOV.
 pub fn compute_target_fov(
     game_fov: f32,
-    custom_fov: f32,
+    custom_hfov: f32,
     driving_fov_delta: f32,
     is_aiming: bool,
 ) -> Option<f32> {
     if !game_fov.is_finite() || game_fov < SCOPE_FOV_PASSTHROUGH_BELOW {
         return None;
     }
-    let delta = if driving_fov_delta.is_finite() {
-        driving_fov_delta
+    let delta_v = if driving_fov_delta.is_finite() {
+        driving_fov_delta / STANDARD_ASPECT_16_9
     } else {
         0.0
     };
-    if !custom_fov.is_finite() || custom_fov <= 0.0 {
-        if delta.abs() < 1e-4 {
+    if !custom_hfov.is_finite() || custom_hfov <= 0.0 {
+        if delta_v.abs() < 1e-4 {
             return None;
         }
-        return Some((game_fov + delta).clamp(MIN_EFFECTIVE_FOV, MAX_EFFECTIVE_FOV));
+        return Some((game_fov + delta_v).clamp(MIN_EFFECTIVE_FOV, MAX_EFFECTIVE_FOV));
     }
-    if is_aiming && game_fov < custom_fov {
+    let target_vfov = hfov_to_vfov(custom_hfov);
+    if is_aiming && game_fov < target_vfov {
         // Respect native ADS zoom when aiming down sights.
-        if delta.abs() < 1e-4 {
+        if delta_v.abs() < 1e-4 {
             return None;
         }
-        return Some((game_fov + delta).clamp(MIN_EFFECTIVE_FOV, MAX_EFFECTIVE_FOV));
+        return Some((game_fov + delta_v).clamp(MIN_EFFECTIVE_FOV, MAX_EFFECTIVE_FOV));
     }
-    Some((custom_fov + delta).clamp(MIN_EFFECTIVE_FOV, MAX_EFFECTIVE_FOV))
+    Some((target_vfov + delta_v).clamp(MIN_EFFECTIVE_FOV, MAX_EFFECTIVE_FOV))
 }
 
 #[cfg(test)]
@@ -462,12 +504,12 @@ mod tests {
         let mut sm = View4StateMachine::new();
 
         // Baseline frame on View 3 (far = index 2).
-        assert_eq!(sm.step_selector(snap(100, 2, MODE_THIRD, false, 1000), true), SelectorAction::None);
+        assert_eq!(sm.step_selector(snap(100, 2, MODE_THIRD, false, 1000), true, false), SelectorAction::None);
         assert!(!sm.is_on());
 
         // Player holds D-Pad Down + X -> game cycles View 3 -> View 4 (slot4 = true).
         assert_eq!(
-            sm.step_selector(snap(200, 3, MODE_THIRD, true, 1016), true),
+            sm.step_selector(snap(200, 3, MODE_THIRD, true, 1016), true, false),
             SelectorAction::EnteredView4 { from_view: 2 }
         );
         assert!(sm.is_on());
@@ -475,14 +517,53 @@ mod tests {
 
         // Double-stamp press 200 ms later (within 500 ms settle window) MUST NOT kick player out!
         assert_eq!(
-            sm.step_selector(snap(220, 0, MODE_THIRD, false, 1216), true),
+            sm.step_selector(snap(220, 0, MODE_THIRD, false, 1216), true, false),
             SelectorAction::KeepSlot4 { reselect: false }
         );
         assert!(sm.is_on());
 
         // After 500 ms settle window, a genuine camera-button press leaves View 4 -> View 1.
         assert_eq!(
-            sm.step_selector(snap(300, 0, MODE_THIRD, false, 1600), true),
+            sm.step_selector(snap(300, 0, MODE_THIRD, false, 1600), true, false),
+            SelectorAction::LeaveToView1
+        );
+        assert!(!sm.is_on());
+    }
+
+    #[test]
+    fn native_game_fp_cycles_in_reasserts_and_exits_cleanly() {
+        let mut sm = View4StateMachine::new();
+        assert_eq!(sm.step_selector(snap(100, 2, MODE_THIRD, false, 1000), true, true), SelectorAction::None);
+
+        // Entering View 4 in Native GTA VI FP mode.
+        assert_eq!(
+            sm.step_selector(snap(200, 3, MODE_THIRD, true, 1016), true, true),
+            SelectorAction::EnteredView4 { from_view: 2 }
+        );
+        assert!(sm.is_on());
+
+        // Double-stamp press within 500 ms settle window is ignored (stays in Native FP).
+        assert_eq!(
+            sm.step_selector(snap(220, 3, MODE_FIRST, true, 1200), true, true),
+            SelectorAction::IgnoredPress
+        );
+        assert!(sm.is_on());
+
+        // If game drops mode back to MODE_THIRD without a press (e.g. vehicle transition),
+        // state machine re-asserts Native FP cleanly (throttled every 30 frames).
+        let mut reasserts = 0;
+        for i in 0..65u64 {
+            if sm.step_selector(snap(220, 0, MODE_THIRD, false, 1600 + i * 16), true, true)
+                == SelectorAction::ReassertNativeFp
+            {
+                reasserts += 1;
+            }
+        }
+        assert!((2..=3).contains(&reasserts), "expected 2-3 throttled reasserts, got {reasserts}");
+
+        // Settled camera press while in MODE_FIRST (even if slot4 is still true!) exits cleanly!
+        assert_eq!(
+            sm.step_selector(snap(350, 3, MODE_FIRST, true, 3000), true, true),
             SelectorAction::LeaveToView1
         );
         assert!(!sm.is_on());
@@ -491,16 +572,16 @@ mod tests {
     #[test]
     fn aiming_and_vehicle_transitions_keep_first_person_active() {
         let mut sm = View4StateMachine::new();
-        sm.step_selector(snap(100, 2, MODE_THIRD, false, 1000), true);
+        sm.step_selector(snap(100, 2, MODE_THIRD, false, 1000), true, false);
         assert_eq!(
-            sm.step_selector(snap(200, 3, MODE_THIRD, true, 1016), true),
+            sm.step_selector(snap(200, 3, MODE_THIRD, true, 1016), true, false),
             SelectorAction::EnteredView4 { from_view: 2 }
         );
 
         // Player aims a weapon or enters a vehicle: game drops slot4 WITHOUT changing press_time!
         let mut reselects = 0;
         for i in 0..70u64 {
-            let act = sm.step_selector(snap(200, 0, MODE_THIRD, false, 1600 + i * 16), true);
+            let act = sm.step_selector(snap(200, 0, MODE_THIRD, false, 1600 + i * 16), true, false);
             if act == (SelectorAction::KeepSlot4 { reselect: true }) {
                 reselects += 1;
             }
@@ -513,7 +594,7 @@ mod tests {
 
         // Once settled, pressing the camera change button still leaves cleanly to View 1.
         assert_eq!(
-            sm.step_selector(snap(350, 0, MODE_THIRD, false, 3000), true),
+            sm.step_selector(snap(350, 0, MODE_THIRD, false, 3000), true, false),
             SelectorAction::LeaveToView1
         );
         assert!(!sm.is_on());
@@ -522,8 +603,8 @@ mod tests {
     #[test]
     fn non_gameplay_view4_camera_falls_back_to_view1_underneath() {
         let mut sm = View4StateMachine::new();
-        sm.step_selector(snap(100, 2, MODE_THIRD, false, 1000), true);
-        sm.step_selector(snap(200, 3, MODE_THIRD, true, 1016), true);
+        sm.step_selector(snap(100, 2, MODE_THIRD, false, 1000), true, false);
+        sm.step_selector(snap(200, 3, MODE_THIRD, true, 1016), true, false);
         assert!(sm.is_on());
         assert!(!sm.is_fallback());
 
@@ -540,7 +621,7 @@ mod tests {
         // While in fallback, slot4 == false without a press must NOT re-select slot4.
         for i in 0..40u64 {
             assert_eq!(
-                sm.step_selector(snap(200, 0, MODE_THIRD, false, 1600 + i * 16), true),
+                sm.step_selector(snap(200, 0, MODE_THIRD, false, 1600 + i * 16), true, false),
                 SelectorAction::None
             );
         }
@@ -548,7 +629,7 @@ mod tests {
 
         // Camera press still leaves First Person and clears fallback.
         assert_eq!(
-            sm.step_selector(snap(300, 0, MODE_THIRD, false, 2500), true),
+            sm.step_selector(snap(300, 0, MODE_THIRD, false, 2500), true, false),
             SelectorAction::LeaveToView1
         );
         assert!(!sm.is_on());
@@ -608,17 +689,31 @@ mod tests {
     }
 
     #[test]
+    fn hfov_to_vfov_matches_16_9_perspective_without_fisheye() {
+        // 90° horizontal on 16:9 -> 2*atan(tan(45°) / (16/9)) = 58.7155° vertical.
+        assert!((hfov_to_vfov(90.0) - 58.7155).abs() < 0.05);
+        // 75° horizontal -> 2*atan(tan(37.5°) / (16/9)) = 46.6921° vertical.
+        assert!((hfov_to_vfov(75.0) - 46.6921).abs() < 0.05);
+        // 105° horizontal -> 2*atan(tan(52.5°) / (16/9)) = 72.4876° vertical.
+        assert!((hfov_to_vfov(105.0) - 72.4876).abs() < 0.05);
+        // 0° -> 0° (Game Default).
+        assert_eq!(hfov_to_vfov(0.0), 0.0);
+    }
+
+    #[test]
     fn fov_passes_through_scopes_and_ads_while_supporting_speed_fov() {
-        // Sniper scope (<30°) always untouched.
-        assert_eq!(compute_target_fov(18.0, 85.0, 5.0, true), None);
+        // Sniper scope (<30° vertical) always untouched.
+        assert_eq!(compute_target_fov(18.0, 90.0, 5.0, true), None);
         // Game default (0°) on foot -> untouched.
         assert_eq!(compute_target_fov(52.0, 0.0, 0.0, false), None);
-        // Game default (0°) while driving fast -> game FOV + speed FOV delta.
-        assert_eq!(compute_target_fov(52.0, 0.0, 8.5, false), Some(60.5));
-        // Custom FOV (80°) normal -> custom + delta.
-        assert_eq!(compute_target_fov(52.0, 80.0, 6.0, false), Some(86.0));
-        // Custom FOV (80°) while aiming (game ADS FOV 40°) -> respects ADS zoom!
-        assert_eq!(compute_target_fov(40.0, 80.0, 0.0, true), None);
+        // Game default (0°) while driving fast -> game vertical FOV + scaled vertical delta.
+        let drv = compute_target_fov(52.0, 0.0, 8.8889, false).unwrap();
+        assert!((drv - 57.0).abs() < 0.05, "got {drv}");
+        // Custom 90° HFOV normal -> ~58.72° VFOV + scaled delta (~3.375° VFOV for 6° HFOV).
+        let custom = compute_target_fov(52.0, 90.0, 6.0, false).unwrap();
+        assert!((custom - (58.7155 + 6.0 / STANDARD_ASPECT_16_9)).abs() < 0.08, "got {custom}");
+        // Custom 90° HFOV (~58.7° VFOV) while aiming (game ADS FOV 40° VFOV) -> respects ADS zoom!
+        assert_eq!(compute_target_fov(40.0, 90.0, 0.0, true), None);
     }
 
     #[test]
@@ -656,7 +751,7 @@ mod tests {
 
         // Subsequent step with native_view4=false does nothing.
         assert_eq!(
-            sm.step_selector(snap(999, 3, MODE_THIRD, true, 6000), false),
+            sm.step_selector(snap(999, 3, MODE_THIRD, true, 6000), false, false),
             SelectorAction::None
         );
         assert!(!sm.is_on());
@@ -665,15 +760,15 @@ mod tests {
     #[test]
     fn cinematic_and_game_fp_modes_do_not_falsely_trigger_view4() {
         let mut sm = View4StateMachine::new();
-        sm.step_selector(snap(100, 2, MODE_THIRD, false, 1000), true);
+        sm.step_selector(snap(100, 2, MODE_THIRD, false, 1000), true, false);
         // Cinematic camera mode (1) or game's internal mode 2 must not hijack View 4.
         assert_eq!(
-            sm.step_selector(snap(200, 3, MODE_CINEMATIC, true, 1200), true),
+            sm.step_selector(snap(200, 3, MODE_CINEMATIC, true, 1200), true, false),
             SelectorAction::None
         );
         assert!(!sm.is_on());
         assert_eq!(
-            sm.step_selector(snap(300, 3, MODE_FIRST, true, 1400), true),
+            sm.step_selector(snap(300, 3, MODE_FIRST, true, 1400), true, false),
             SelectorAction::None
         );
         assert!(!sm.is_on());

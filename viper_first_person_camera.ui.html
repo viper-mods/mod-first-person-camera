@@ -304,7 +304,7 @@
         <h1>First Person Camera</h1>
         <p>Native Camera View 4 on foot and in vehicles with Dynamic Driving Camera physics.</p>
       </div>
-      <span class="badge" id="versionBadge">v0.2.1</span>
+      <span class="badge" id="versionBadge">v0.2.2-beta.1</span>
     </div>
 
     <div class="card">
@@ -319,6 +319,16 @@
         </div>
         <label class="switch">
           <input type="checkbox" id="native_view4" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <span class="row-label">Native GTA VI First-Person Mode (Recommended)</span>
+          <span class="sub">Uses GTA VI's built-in first-person camera (zero fisheye distortion, native hands/weapons/cockpit) with automatic head-bone fallback. Turn OFF to force head-bone camera mode.</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="native_game_fp" checked />
           <span class="track"><span class="thumb"></span></span>
         </label>
       </div>
@@ -405,9 +415,9 @@
         </label>
       </div>
       <div class="row" id="fovSliderWrap">
-        <span class="row-label">Base Field of View</span>
+        <span class="row-label">Horizontal Field of View (16:9)</span>
         <span class="val" id="val_fov">Game Default</span>
-        <input type="range" id="fov" min="60" max="105" step="1" value="80" />
+        <input type="range" id="fov" min="65" max="110" step="1" value="90" />
       </div>
       <div class="row">
         <span class="row-label">Near Clip Plane</span>
@@ -482,6 +492,7 @@
         keys: {},
         mod: {
           native_view4: true,
+          native_game_fp: true,
           yield_to_bbc_mods: false,
           fov: 0,
           head_foot_up: 0.06,
@@ -572,15 +583,16 @@
         preservedKeys = Object.assign({}, keys);
         $('key_toggle').value = typeof keys.toggle === 'string' ? keys.toggle : '';
         $('native_view4').checked = boolVal(mod.native_view4, DEFAULTS.mod.native_view4);
+        $('native_game_fp').checked = boolVal(mod.native_game_fp, DEFAULTS.mod.native_game_fp);
         $('yield_to_bbc_mods').checked = boolVal(mod.yield_to_bbc_mods, DEFAULTS.mod.yield_to_bbc_mods);
 
         const loadedFov = num(mod.fov, DEFAULTS.mod.fov);
         if (loadedFov > 0) {
           $('custom_fov_enabled').checked = true;
-          $('fov').value = Math.min(105, Math.max(60, Math.round(loadedFov)));
+          $('fov').value = Math.min(110, Math.max(65, Math.round(loadedFov)));
         } else {
           $('custom_fov_enabled').checked = false;
-          $('fov').value = 80;
+          $('fov').value = 90;
         }
 
         $('head_foot_up').value = num(mod.head_foot_up, DEFAULTS.mod.head_foot_up);
@@ -611,12 +623,13 @@
           delete nextKeys.toggle;
         }
         const fovVal = $('custom_fov_enabled').checked
-          ? Math.round(num($('fov').value, 80))
+          ? Math.round(num($('fov').value, 90))
           : 0;
         return {
           keys: nextKeys,
           mod: {
             native_view4: Boolean($('native_view4').checked),
+            native_game_fp: Boolean($('native_game_fp').checked),
             yield_to_bbc_mods: Boolean($('yield_to_bbc_mods').checked),
             fov: fovVal,
             head_foot_up: Number(num($('head_foot_up').value, DEFAULTS.mod.head_foot_up).toFixed(2)),
@@ -647,7 +660,7 @@
         });
       });
 
-      ['native_view4', 'yield_to_bbc_mods', 'custom_fov_enabled'].forEach((id) => {
+      ['native_view4', 'native_game_fp', 'yield_to_bbc_mods', 'custom_fov_enabled'].forEach((id) => {
         $(id).addEventListener('change', () => {
           updateReadouts();
           setStatus('Unsaved changes', 'warn');

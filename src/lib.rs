@@ -48,10 +48,10 @@ viper::register!(register);
 
 const TICK_MS: u64 = 16;
 
-/// `0.0` = Game Default (preserves GTA VI's native FOV & ADS zoom; custom range `60°..105°`).
+/// `0.0` = Game Default (preserves GTA VI's native FOV & ADS zoom; custom 16:9 horizontal FOV `65°..110°`).
 const DEFAULT_FOV: f32 = 0.0;
-const MIN_CUSTOM_FOV: f32 = 60.0;
-const MAX_CUSTOM_FOV: f32 = 105.0;
+const MIN_CUSTOM_FOV: f32 = 65.0;
+const MAX_CUSTOM_FOV: f32 = 110.0;
 
 /// Eye offsets relative to the player ped's `skel_head` bone (metres).
 const DEFAULT_HEAD_FOOT_UP: f32 = 0.06;
@@ -68,7 +68,7 @@ const MIN_NEAR_CLIP: f32 = 0.02;
 const MAX_NEAR_CLIP: f32 = 0.50;
 
 const FOV_PRESETS: &[f32] = &[
-    0.0, 60.0, 65.0, 70.0, 75.0, 80.0, 85.0, 90.0, 95.0, 100.0, 105.0,
+    0.0, 65.0, 70.0, 75.0, 80.0, 85.0, 90.0, 95.0, 100.0, 105.0, 110.0,
 ];
 const NEAR_CLIP_PRESETS: &[(&str, f32)] = &[
     ("Ultra Close (0.04 m)", 0.04),
@@ -97,10 +97,14 @@ const PAGE_CLIP: u32 = 6;
 struct Config {
     /// Integrate First Person as Camera View 4 in GTA VI's built-in camera selector (default ON).
     native_view4: bool,
+    /// Use GTA VI's own Native First-Person camera (`mode = 2` / `+0xD4 = 1`) with automatic
+    /// `skel_head` fallback (default ON). Disable to force pure head-bone camera mode.
+    native_game_fp: bool,
     /// When `true`, yield cleanly if `bbc_mods.dll` has placed its First Person hooks.
     /// Defaults to `false` so chaining works seamlessly when BBC First Person is turned OFF.
     yield_to_bbc_mods: bool,
-    /// Base vertical FOV in degrees (`0.0` = Game Default, or `60.0..=105.0`).
+    /// Base 16:9 horizontal FOV in degrees (`0.0` = Game Default, or `65.0..=110.0`), converted
+    /// cleanly to RAGE vertical FOV so there is zero fisheye distortion.
     fov: f32,
     /// On-foot vertical offset from `skel_head` (metres).
     head_foot_up: f32,
@@ -120,6 +124,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             native_view4: true,
+            native_game_fp: true,
             yield_to_bbc_mods: false,
             fov: DEFAULT_FOV,
             head_foot_up: DEFAULT_HEAD_FOOT_UP,
@@ -136,6 +141,17 @@ impl Config {
     fn apply_lookup<'a>(&mut self, mut get: impl FnMut(&str) -> Option<&'a str>) {
         if let Some(v) = parse_bool_setting(get("native_view4")) {
             self.native_view4 = v;
+        }
+        if let Some(raw_mode) = get("camera_mode") {
+            let m = raw_mode.trim();
+            if m.eq_ignore_ascii_case("native") || m.eq_ignore_ascii_case("game") {
+                self.native_game_fp = true;
+            } else if m.eq_ignore_ascii_case("head_bone") || m.eq_ignore_ascii_case("headbone") {
+                self.native_game_fp = false;
+            }
+        }
+        if let Some(v) = parse_bool_setting(get("native_game_fp")) {
+            self.native_game_fp = v;
         }
         if let Some(v) = parse_bool_setting(get("yield_to_bbc_mods")) {
             self.yield_to_bbc_mods = v;
@@ -195,6 +211,8 @@ impl Config {
         let s = g.settings();
         let keys = [
             "native_view4",
+            "camera_mode",
+            "native_game_fp",
             "yield_to_bbc_mods",
             "fov",
             "head_foot_up",
@@ -243,6 +261,7 @@ impl Config {
     fn to_native_config(&self) -> NativeCameraConfig {
         NativeCameraConfig {
             native_view4: self.native_view4,
+            native_game_fp: self.native_game_fp,
             yield_to_bbc_mods: self.yield_to_bbc_mods,
             fov: self.fov,
             foot_up: self.head_foot_up,
@@ -264,6 +283,7 @@ impl Config {
     fn save_to_settings(&self, g: &Game<'_>) -> Result<()> {
         let s = g.settings();
         s.set("native_view4", self.native_view4)?;
+        s.set("native_game_fp", self.native_game_fp)?;
         s.set("yield_to_bbc_mods", self.yield_to_bbc_mods)?;
         s.set("fov", format!("{:.1}", self.fov))?;
         s.set("head_foot_up", format!("{:.2}", self.head_foot_up))?;
@@ -491,9 +511,10 @@ fn register(m: &mut Mod) {
             let in_veh = native_hooks::is_in_vehicle();
             let eff_fov = native_hooks::applied_fov();
             let msg = format!(
-                "enabled={} native_view4={} hooks={} chained={} yielded_to_bbc={} yield_to_bbc_mods={} bbc_hooks_detected={} in_vehicle={} preset={} fov={:.2} base_fov={:.1} yaw_deg={:.2} pitch_deg={:.2} roll_deg={:.2} shake_mm={:.2} look_auth={:.2}",
+                "enabled={} native_view4={} native_game_fp={} hooks={} chained={} yielded_to_bbc={} yield_to_bbc_mods={} bbc_hooks_detected={} in_vehicle={} preset={} vfov={:.2} base_hfov={:.1} yaw_deg={:.2} pitch_deg={:.2} roll_deg={:.2} shake_mm={:.2} look_auth={:.2}",
                 fp_on,
                 st.config.native_view4,
+                st.config.native_game_fp,
                 native_hooks::hooks_placed(),
                 native_hooks::is_chained(),
                 native_hooks::is_yielded_to_bbc(),
@@ -674,6 +695,8 @@ impl ConfigMenu {
                 .description("Switch between first-person and third-person immediately."),
             Row::toggle("Native Camera View 4", cfg.native_view4 && !native_hooks::is_yielded_to_bbc())
                 .description(view4_desc),
+            Row::toggle("Native GTA VI FP Mode", cfg.native_game_fp)
+                .description("ON (default): GTA VI's native first-person camera (zero distortion, native hands/cockpit) with head-bone fallback. OFF: head-bone camera."),
             Row::toggle("Yield to BBC Mods", cfg.yield_to_bbc_mods)
                 .description("OFF (default): chains cleanly with bbc_mods.dll when BBC First Person is OFF. ON: yields to BBC."),
             Row::submenu("Dynamic Driving Camera")
@@ -681,7 +704,7 @@ impl ConfigMenu {
                 .description("Presets & sliders for drift look-ahead, speed FOV, pitch impulse, and road shake."),
             Row::submenu("Field of View")
                 .detail(cfg.fov_label())
-                .description("Game Default (0°) or custom vertical FOV (60° to 105°); scopes & ADS always zoom natively."),
+                .description("Game Default (0°) or distortion-free 16:9 horizontal FOV (65° to 110°); scopes & ADS always zoom natively."),
             Row::submenu("On-Foot Eye Offsets")
                 .detail(format!("{:+.2}m / {:+.2}m", cfg.head_foot_up, cfg.head_foot_forward))
                 .description("Fine-tune eye up and forward position relative to head bone (skel_head)."),
@@ -863,6 +886,20 @@ impl MenuHandler for ConfigMenu {
                 row: 2,
                 on,
             } => {
+                self.state.borrow_mut().config.native_game_fp = on;
+                push_config(&self.state);
+                let _ = g.notify(if on {
+                    "Camera Mode: Native GTA VI First-Person (distortion-free)"
+                } else {
+                    "Camera Mode: Head Bone (skel_head)"
+                });
+                self.refresh_current_page(menu);
+            }
+            MenuEvent::Toggled {
+                page: PAGE_MAIN,
+                row: 3,
+                on,
+            } => {
                 self.state.borrow_mut().config.yield_to_bbc_mods = on;
                 let cfg = self.state.borrow().config;
                 if on && native_hooks::is_bbc_hooks_detected() {
@@ -909,29 +946,29 @@ impl MenuHandler for ConfigMenu {
                 page: PAGE_MAIN,
                 row,
             } => match row {
-                3 => menu.push(Page::new(
+                4 => menu.push(Page::new(
                     PAGE_DRIVING,
                     "Dynamic Driving Camera",
                     self.driving_rows(),
                 )),
-                4 => menu.push(Page::new(PAGE_FOV, "Field of View", self.fov_rows())),
-                5 => menu.push(Page::new(
+                5 => menu.push(Page::new(PAGE_FOV, "Field of View", self.fov_rows())),
+                6 => menu.push(Page::new(
                     PAGE_FOOT,
                     "On-Foot Eye Offsets",
                     self.foot_rows(),
                 )),
-                6 => menu.push(Page::new(
+                7 => menu.push(Page::new(
                     PAGE_VEH,
                     "Vehicle Eye Offsets",
                     self.veh_rows(),
                 )),
-                7 => menu.push(Page::new(PAGE_CLIP, "Near Clip Plane", self.clip_rows())),
-                8 => {
+                8 => menu.push(Page::new(PAGE_CLIP, "Near Clip Plane", self.clip_rows())),
+                9 => {
                     let cfg = self.state.borrow().config;
                     cfg.save_to_settings(g)?;
                     let _ = g.notify("First Person Camera: settings saved");
                 }
-                9 => {
+                10 => {
                     {
                         let mut st = self.state.borrow_mut();
                         st.config = Config::default();
@@ -1083,6 +1120,7 @@ mod tests {
     fn default_config_enables_native_view4_and_dynamic_preset() {
         let cfg = Config::default();
         assert!(cfg.native_view4);
+        assert!(cfg.native_game_fp);
         assert!(!cfg.yield_to_bbc_mods);
         assert_eq!(cfg.fov, 0.0);
         assert_eq!(cfg.head_foot_up, DEFAULT_HEAD_FOOT_UP);
@@ -1101,11 +1139,13 @@ mod tests {
     fn config_lookup_applies_view4_and_preset_overrides() {
         let subtle = Config::from_lookup(|k| match k {
             "native_view4" => Some("false"),
+            "native_game_fp" => Some("false"),
             "yield_to_bbc_mods" => Some("true"),
             "driving_preset" => Some("subtle"),
             _ => None,
         });
         assert!(!subtle.native_view4);
+        assert!(!subtle.native_game_fp);
         assert!(subtle.yield_to_bbc_mods);
         assert_eq!(subtle.driving, DrivingPreset::Subtle.defaults());
 
@@ -1130,6 +1170,7 @@ mod tests {
     fn config_clamps_extreme_and_nan_values() {
         let cfg = Config {
             native_view4: true,
+            native_game_fp: true,
             yield_to_bbc_mods: false,
             fov: f32::NAN,
             head_foot_up: 99.0,
